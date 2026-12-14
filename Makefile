@@ -1,7 +1,7 @@
-﻿lint:
-	ruff check src/backend
+lint:
+	ruff check src/backend --config src/backend/pyproject.toml
 	npm --prefix src/frontend run lint
 
 test:
-	PYTHONPATH=src/backend pytest src/backend
+	pytest -c src/backend/pyproject.toml src/backend
 	npm --prefix src/frontend test

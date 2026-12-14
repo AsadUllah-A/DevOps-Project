@@ -89,3 +89,4 @@ def get_me(current_user: User = Depends(get_current_user)):
         email=current_user.email,
         display_name=current_user.display_name,
     )
+    )

@@ -52,6 +52,8 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
     user2_headers = _auth_header("creator2@pakcut.pk")
     token1 = user1_headers["Authorization"].split()[1]
 
+
+    # Unsupported file type returns 415
     bad_type = client.post(
         "/api/videos",
         headers=user1_headers,
@@ -59,6 +61,7 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
     )
     assert bad_type.status_code == 415
 
+    # Oversized file returns 413
     oversize = client.post(
         "/api/videos",
         headers=user1_headers,
@@ -66,6 +69,7 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
     )
     assert oversize.status_code == 413
 
+    # Valid mp4 upload
     sample_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
     up = client.post(
         "/api/videos",
@@ -76,6 +80,9 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
     assert up.status_code == 201
     video_id = up.json()["id"]
 
+    assert up.json()["title"] == "Desi Vlog 1"
+
+    # List videos for user1
     listing = client.get("/api/videos", headers=user1_headers)
     assert listing.status_code == 200
     assert len(listing.json()) == 1
@@ -84,5 +91,11 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
     assert stream.status_code == 200
     assert stream.content == sample_bytes
 
+    # Stream video file
+    stream = client.get(f"/api/videos/{video_id}/file", headers=user1_headers)
+    assert stream.status_code == 200
+    assert stream.content == sample_bytes
+
+    # User2 cannot access User1 video
     forbidden = client.get(f"/api/videos/{video_id}", headers=user2_headers)
     assert forbidden.status_code == 404

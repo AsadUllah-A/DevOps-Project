@@ -6,6 +6,9 @@ import jwt
 from auth import ALGORITHM, get_current_user, get_jwt_secret
 from database import get_db
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from auth import get_current_user
+from database import get_db
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from models import User, Video
 from pydantic import BaseModel
@@ -137,6 +140,10 @@ def stream_video(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
 
     video = db.query(Video).filter(Video.id == video_id, Video.owner_id == user_id).first()
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    video = db.query(Video).filter(Video.id == video_id, Video.owner_id == current_user.id).first()
     if not video:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     file_path = get_upload_dir() / video.stored_filename

@@ -1,10 +1,5 @@
-﻿import os
+import os
 from contextlib import asynccontextmanager
-
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
-from sqlalchemy.orm import Session
 
 from auth import (
     LoginRequest,
@@ -17,8 +12,13 @@ from auth import (
     verify_password,
 )
 from database import Base, engine, get_db
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from models import User
+from sqlalchemy.orm import Session
 from version import APP_VERSION
+from videos import router as videos_router
 
 
 @asynccontextmanager
@@ -38,6 +38,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(videos_router)
 
 
 @app.get("/health")

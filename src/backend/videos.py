@@ -2,6 +2,10 @@ import os
 import uuid
 from pathlib import Path
 
+import jwt
+from auth import ALGORITHM, get_current_user, get_jwt_secret
+from database import get_db
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from auth import get_current_user
 from database import get_db
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -124,6 +128,18 @@ def get_video(
 @router.get("/{video_id}/file")
 def stream_video(
     video_id: int,
+    token: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token required")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[ALGORITHM])
+        user_id = int(payload.get("sub", 0))
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
+
+    video = db.query(Video).filter(Video.id == video_id, Video.owner_id == user_id).first()
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

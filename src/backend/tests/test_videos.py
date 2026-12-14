@@ -50,6 +50,8 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
 
     user1_headers = _auth_header("creator1@pakcut.pk")
     user2_headers = _auth_header("creator2@pakcut.pk")
+    token1 = user1_headers["Authorization"].split()[1]
+
 
     # Unsupported file type returns 415
     bad_type = client.post(
@@ -77,12 +79,17 @@ def test_video_upload_list_stream_and_isolation(tmp_path, monkeypatch):
     )
     assert up.status_code == 201
     video_id = up.json()["id"]
+
     assert up.json()["title"] == "Desi Vlog 1"
 
     # List videos for user1
     listing = client.get("/api/videos", headers=user1_headers)
     assert listing.status_code == 200
     assert len(listing.json()) == 1
+
+    stream = client.get(f"/api/videos/{video_id}/file?token={token1}")
+    assert stream.status_code == 200
+    assert stream.content == sample_bytes
 
     # Stream video file
     stream = client.get(f"/api/videos/{video_id}/file", headers=user1_headers)

@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 
 from database import Base
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
 
 
 class User(Base):

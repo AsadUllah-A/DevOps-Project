@@ -33,6 +33,14 @@ def urdu_to_roman(text: str) -> str:
         return ""
     out = [URDU_TO_ROMAN_MAP.get(ch, ch) for ch in text]
     return " ".join("".join(out).split())
+    out = []
+    for ch in text:
+        if ch in URDU_TO_ROMAN_MAP:
+            out.append(URDU_TO_ROMAN_MAP[ch])
+        else:
+            out.append(ch)
+    roman = "".join(out)
+    return " ".join(roman.split())
 
 
 def get_fonts_dir() -> Path:
@@ -42,6 +50,7 @@ def get_fonts_dir() -> Path:
 
 
 def transcribe_video_file(video_path: Path) -> list[dict]:
+    """Extract audio with ffmpeg and transcribe with faster-whisper; fallback safely on CPU/CI."""
     model_name = os.getenv("WHISPER_MODEL", "tiny")
     wav_path = video_path.with_suffix(".wav")
     try:
@@ -76,6 +85,7 @@ def transcribe_video_file(video_path: Path) -> list[dict]:
     finally:
         wav_path.unlink(missing_ok=True)
 
+    # Risk R2 deterministic fallback segments when ffmpeg/whisper is unavailable
     return [
         {
             "start_sec": 0.0,

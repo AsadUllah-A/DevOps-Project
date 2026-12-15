@@ -31,6 +31,8 @@ URDU_TO_ROMAN_MAP = {
 def urdu_to_roman(text: str) -> str:
     if not text:
         return ""
+    out = [URDU_TO_ROMAN_MAP.get(ch, ch) for ch in text]
+    return " ".join("".join(out).split())
     out = []
     for ch in text:
         if ch in URDU_TO_ROMAN_MAP:

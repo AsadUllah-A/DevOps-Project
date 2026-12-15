@@ -11,6 +11,7 @@ from auth import (
     hash_password,
     verify_password,
 )
+from captions import router as captions_router
 from database import Base, engine, get_db
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +42,7 @@ app.add_middleware(
 )
 
 app.include_router(videos_router)
+app.include_router(captions_router)
 
 
 @app.get("/health")

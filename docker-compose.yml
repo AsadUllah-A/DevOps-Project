@@ -1,29 +1,41 @@
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-pakcut}
-      POSTGRES_USER: ${POSTGRES_USER:-pakcut}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
+      POSTGRES_DB: ${DB_NAME:-pakcut}
+      POSTGRES_USER: ${DB_USER:-pakcut}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-pakcutpass}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
-      timeout: 3s
+      timeout: 5s
       retries: 10
 
   backend:
     build:
       context: .
       dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
     environment:
       APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      UPLOAD_DIR: /data/uploads
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      WHISPER_MODEL: ${WHISPER_MODEL:-tiny}
+      ENABLE_FAULT_ENDPOINT: ${ENABLE_FAULT_ENDPOINT:-false}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-local-env}
       DB_HOST: postgres
       DB_PORT: "5432"
-      DB_NAME: ${POSTGRES_DB:-pakcut}
-      DB_USER: ${POSTGRES_USER:-pakcut}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
+      DB_NAME: ${DB_NAME:-pakcut}
+      DB_USER: ${DB_USER:-pakcut}
+      DB_PASSWORD: ${DB_PASSWORD:-pakcutpass}
+      DATABASE_URL: postgresql://${DB_USER:-pakcut}:${DB_PASSWORD:-pakcutpass}@postgres:5432/${DB_NAME:-pakcut}
+    volumes:
+      - uploads_data:/data/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -34,6 +46,7 @@ services:
     build:
       context: .
       dockerfile: docker/frontend.Dockerfile
+    restart: unless-stopped
     depends_on:
       - backend
     ports:
@@ -41,3 +54,4 @@ services:
 
 volumes:
   postgres_data:
+  uploads_data:

@@ -11,6 +11,7 @@ from auth import (
     hash_password,
     verify_password,
 )
+from captions import router as captions_router
 from database import Base, engine, get_db
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +42,7 @@ app.add_middleware(
 )
 
 app.include_router(videos_router)
+app.include_router(captions_router)
 
 
 @app.get("/health")
@@ -52,6 +54,16 @@ def health_check():
 @app.get("/metrics")
 def metrics():
     return metrics_response()
+
+
+@app.get("/api/debug/fail")
+def debug_fail():
+    if os.getenv("ENABLE_DEBUG_ENDPOINTS", "false").lower() != "true":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Simulated 500 error for alert testing",
+    )
 
 
 @app.post("/api/auth/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)

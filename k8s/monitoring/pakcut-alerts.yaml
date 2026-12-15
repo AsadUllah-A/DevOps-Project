@@ -1,0 +1,25 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: pakcut-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: pakcut.rules
+      rules:
+        - alert: PakCutHighErrorRate
+          expr: |
+            (
+              sum(rate(http_requests_total{status_code=~"5.."}[2m]))
+              /
+              sum(rate(http_requests_total[2m]))
+            ) > 0.05
+          for: 2m
+          labels:
+            severity: critical
+            service: pakcut-backend
+          annotations:
+            summary: "PakCut 5xx error rate exceeded 5%"
+            description: "More than 5% of HTTP requests to PakCut backend returned 5xx errors over the last 2 minutes."

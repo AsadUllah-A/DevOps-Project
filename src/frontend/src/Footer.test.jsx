@@ -1,10 +1,10 @@
-﻿import { render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { describe, it, expect } from 'vitest';
 import Footer from './components/Footer';
 
 describe('Footer component', () => {
   it('renders App Version', () => {
     render(<Footer />);
-    expect(screen.getByText(/App Version: v1.0.0/i)).toBeTruthy();
+    expect(screen.getByText(/App Version: v1.0.1/i)).toBeTruthy();
   });
 });

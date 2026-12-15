@@ -1,7 +1,7 @@
-﻿import { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 export default function Footer() {
-  const [version, setVersion] = useState('v1.0.0');
+  const [version, setVersion] = useState('v1.0.1');
 
   useEffect(() => {
     fetch('/api/health')

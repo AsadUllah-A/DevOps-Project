@@ -1,10 +1,38 @@
-﻿from fastapi import FastAPI
+import os
+from contextlib import asynccontextmanager
+
+from auth import (
+    LoginRequest,
+    RegisterRequest,
+    UserResponse,
+    create_access_token,
+    get_current_user,
+    get_jwt_secret,
+    hash_password,
+    verify_password,
+)
+from captions import router as captions_router
+from database import Base, engine, get_db
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from models import User
+from observability import ObservabilityMiddleware, metrics_response
+from sqlalchemy.orm import Session
 from version import APP_VERSION
+from videos import router as videos_router
 
-app = FastAPI(title="PakCut API", version=APP_VERSION)
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    get_jwt_secret()
+    if os.getenv("SKIP_DB_INIT") != "true":
+        Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="PakCut API", version=APP_VERSION, lifespan=lifespan)
+
+app.add_middleware(ObservabilityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -13,6 +41,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(videos_router)
+app.include_router(captions_router)
+
 
 @app.get("/health")
 @app.get("/api/health")
@@ -20,6 +51,44 @@ def health_check():
     return {"status": "ok", "version": APP_VERSION}
 
 
-@app.get("/metrics", response_class=PlainTextResponse)
-def metrics_stub():
-    return "# pakcut metrics stub\n"
+@app.get("/metrics")
+def metrics():
+    return metrics_response()
+
+
+@app.post("/api/auth/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def register(payload: RegisterRequest, db: Session = Depends(get_db)):
+    existing = db.query(User).filter(User.email == payload.email.lower()).first()
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
+    user = User(
+        email=payload.email.lower(),
+        display_name=payload.display_name.strip(),
+        password_hash=hash_password(payload.password),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return UserResponse(id=user.id, email=user.email, display_name=user.display_name)
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == payload.email.lower()).first()
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    token = create_access_token(user.id, user.email)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {"id": user.id, "email": user.email, "display_name": user.display_name},
+    }
+
+
+@app.get("/api/auth/me", response_model=UserResponse)
+def get_me(current_user: User = Depends(get_current_user)):
+    return UserResponse(
+        id=current_user.id,
+        email=current_user.email,
+        display_name=current_user.display_name,
+    )

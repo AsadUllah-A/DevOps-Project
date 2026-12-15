@@ -1,0 +1,145 @@
+import os
+import uuid
+from pathlib import Path
+
+import jwt
+from auth import ALGORITHM, get_current_user, get_jwt_secret
+from database import get_db
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
+from models import User, Video
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+router = APIRouter(prefix="/api/videos", tags=["videos"])
+
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm"}
+ALLOWED_MIME_TYPES = {"video/mp4", "video/quicktime", "video/webm"}
+
+
+def get_upload_dir() -> Path:
+    path = Path(os.getenv("UPLOAD_DIR", "./uploads"))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_max_upload_bytes() -> int:
+    mb = int(os.getenv("MAX_UPLOAD_MB", "50"))
+    return mb * 1024 * 1024
+
+
+class VideoResponse(BaseModel):
+    id: int
+    title: str
+    original_filename: str
+    size_bytes: int
+    created_at: str
+
+
+def to_video_response(v: Video) -> VideoResponse:
+    return VideoResponse(
+        id=v.id,
+        title=v.title,
+        original_filename=v.original_filename,
+        size_bytes=v.size_bytes,
+        created_at=v.created_at.isoformat(),
+    )
+
+
+@router.post("", response_model=VideoResponse, status_code=status.HTTP_201_CREATED)
+async def upload_video(
+    file: UploadFile = File(...),
+    title: str | None = Form(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    orig_name = file.filename or "video.mp4"
+    ext = Path(orig_name).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS or (file.content_type and file.content_type not in ALLOWED_MIME_TYPES):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported file type. Allowed: mp4, mov, webm",
+        )
+
+    max_bytes = get_max_upload_bytes()
+    upload_dir = get_upload_dir()
+    stored_name = f"{uuid.uuid4().hex}{ext}"
+    dest_path = upload_dir / stored_name
+
+    total_bytes = 0
+    try:
+        with dest_path.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    out.close()
+                    dest_path.unlink(missing_ok=True)
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds {os.getenv('MAX_UPLOAD_MB', '50')} MB limit",
+                    )
+                out.write(chunk)
+    finally:
+        await file.close()
+
+    video = Video(
+        owner_id=current_user.id,
+        title=(title or Path(orig_name).stem).strip() or "Untitled Video",
+        original_filename=orig_name,
+        stored_filename=stored_name,
+        content_type=file.content_type or "video/mp4",
+        size_bytes=total_bytes,
+    )
+    db.add(video)
+    db.commit()
+    db.refresh(video)
+    return to_video_response(video)
+
+
+@router.get("", response_model=list[VideoResponse])
+def list_videos(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    videos = (
+        db.query(Video)
+        .filter(Video.owner_id == current_user.id)
+        .order_by(Video.created_at.desc())
+        .all()
+    )
+    return [to_video_response(v) for v in videos]
+
+
+@router.get("/{video_id}", response_model=VideoResponse)
+def get_video(
+    video_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    video = db.query(Video).filter(Video.id == video_id, Video.owner_id == current_user.id).first()
+    if not video:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    return to_video_response(video)
+
+
+@router.get("/{video_id}/file")
+def stream_video(
+    video_id: int,
+    token: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token required")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[ALGORITHM])
+        user_id = int(payload.get("sub", 0))
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
+
+    video = db.query(Video).filter(Video.id == video_id, Video.owner_id == user_id).first()
+    if not video:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    file_path = get_upload_dir() / video.stored_filename
+    if not file_path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video file missing")
+    return FileResponse(path=file_path, media_type=video.content_type, filename=video.original_filename)

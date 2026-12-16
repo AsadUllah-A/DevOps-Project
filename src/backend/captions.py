@@ -3,6 +3,8 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -30,6 +32,7 @@ from fastapi import (
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from auth import get_current_user
 from database import SessionLocal, get_db
@@ -390,6 +393,18 @@ def _get_whisper_small_model() -> tuple[Any, str]:
                 logger.exception("Failed to load Whisper Small")
                 raise CaptionProcessingError("Unable to load OpenAI Whisper Small model.") from exc
         return _cached_model, canonical_id
+
+
+def warmup_whisper_small_async() -> None:
+    """Pre-load Whisper Small in a background daemon thread so first caption job is fast."""
+    def _runner() -> None:
+        try:
+            _get_whisper_small_model()
+            logger.info("Whisper Small warmup complete")
+        except Exception as exc:
+            logger.warning("Whisper Small warmup skipped (%s)", exc)
+
+    threading.Thread(target=_runner, name="whisper-warmup", daemon=True).start()
 
 
 def _contains_non_latin_letters(value: str) -> bool:
@@ -940,12 +955,26 @@ def transcribe_video_file(
             return []
 
         model, canonical_id = _get_whisper_small_model()
-        whisper_lang, initial_prompt = _whisper_prompt_for_language(speaking_language)
+        if on_progress:
+            on_progress(35)
+        effective_language = speaking_language
+        if speaking_language == "urdu_english_mix" and hasattr(model, "detect_language"):
+            try:
+                det_lang, det_prob, _ = model.detect_language(audio_array)
+                logger.info("Auto-detected primary speech language=%s prob=%.3f", det_lang, det_prob)
+                if det_lang == "en" and float(det_prob) >= 0.70:
+                    effective_language = "english"
+            except Exception as exc:
+                logger.warning("Language detection fallback to Urdu-English mix (%s)", exc)
+
+        whisper_lang, initial_prompt = _whisper_prompt_for_language(effective_language)
+        if on_progress:
+            on_progress(40)
         logger.info(
             "Whisper Small transcription started model=%s language=%s speaking_language=%s duration=%.2fs",
             canonical_id,
             whisper_lang or "auto",
-            speaking_language,
+            effective_language,
             duration,
         )
 
@@ -954,9 +983,9 @@ def transcribe_video_file(
             language=whisper_lang,
             task="transcribe",
             initial_prompt=initial_prompt,
-            beam_size=5,
-            best_of=5,
-            temperature=(0.0, 0.2, 0.4),
+            beam_size=1,
+            best_of=1,
+            temperature=0.0,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
             word_timestamps=True,
@@ -984,7 +1013,7 @@ def transcribe_video_file(
             if s_end > s_start:
                 collected.append(RawSegment(start=round(s_start, 3), end=round(s_end, 3), text=txt, words=tuple(words)))
                 if on_progress and duration > 0:
-                    pct = 20 + int(min(1.0, s_end / duration) * 65)
+                    pct = 40 + int(min(1.0, s_end / duration) * 50)
                     on_progress(pct)
 
     if not collected:
@@ -993,7 +1022,7 @@ def transcribe_video_file(
         return []
 
     refined = refine_caption_segments(collected)
-    if speaking_language == "english":
+    if effective_language == "english":
         roman_list = [seg.text for seg in refined]
     else:
         roman_list = _transliterate_refined_segments_with_groq(refined)
@@ -1102,6 +1131,235 @@ def format_vtt(segments: Iterable[CaptionSegment | dict[str, Any]], *, mode: str
             f"{wrap_subtitle_lines(raw_text)}"
         )
     return "\n\n".join(blocks) + "\n"
+
+
+_PACKAGED_FONTS_DIR = Path(__file__).resolve().parent / "fonts"
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_RTL_RLM = "\u200f"
+_LTR_LRM = "\u200e"
+
+
+def _is_rtl_text(value: str) -> bool:
+    return any("\u0590" <= ch <= "\u08ff" for ch in value)
+
+
+def _ass_time(seconds: float) -> str:
+    clamped = max(0.0, float(seconds))
+    hours = int(clamped // 3600)
+    minutes = int((clamped % 3600) // 60)
+    rem = clamped % 60
+    return f"{hours}:{minutes:02d}:{rem:05.2f}"
+
+
+def _ass_color(hex_color: str) -> str:
+    clean = (hex_color or "").strip()
+    if not _HEX_COLOR_RE.fullmatch(clean):
+        clean = "#FFFFFF"
+    red, green, blue = clean[1:3].upper(), clean[3:5].upper(), clean[5:7].upper()
+    return f"&H00{blue}{green}{red}"
+
+
+def _ass_escape(text: str) -> str:
+    return text.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}").replace("\r", "")
+
+
+def _resolve_export_font(font_family: str, *, is_rtl: bool) -> str:
+    raw = (font_family or "").split(",")[0].strip().strip("\"'")
+    lowered = raw.lower()
+    if is_rtl and lowered in {"", "noto nastaliq urdu", "sans-serif", "arial", "inter", "serif"}:
+        return "Noto Sans Arabic"
+    if lowered in {"", "sans-serif", "inter"}:
+        return "Inter"
+    if lowered == "serif":
+        return "Times New Roman"
+    if lowered == "noto nastaliq urdu":
+        return "Noto Sans Arabic"
+    return raw
+
+
+def _filter_path(path: Path) -> str:
+    return str(path).replace("\\", "/").replace(":", r"\:")
+
+
+def probe_video_dimensions(video_path: Path, ffprobe_binary: str = "ffprobe") -> tuple[int, int]:
+    if not video_path.is_file() or video_path.stat().st_size == 0:
+        raise CaptionProcessingError("Source video file is missing or empty")
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_binary,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        payload = json.loads(res.stdout)
+        streams = payload.get("streams") if isinstance(payload, dict) else None
+        if not streams:
+            raise ValueError("No video stream found")
+        width = int(streams[0]["width"])
+        height = int(streams[0]["height"])
+    except Exception as exc:
+        raise CaptionProcessingError("Unable to read video dimensions for export.") from exc
+    if width <= 0 or height <= 0:
+        raise CaptionProcessingError("Invalid video dimensions for export.")
+    return width, height
+
+
+def build_ass_subtitles(
+    segments: Iterable[CaptionSegment | dict[str, Any]],
+    *,
+    mode: str = "roman",
+    font_family: str = "Inter",
+    font_size: int = 24,
+    color: str = "#FFFFFF",
+    position: str = "bottom",
+    video_width: int = 1280,
+    video_height: int = 720,
+) -> str:
+    """Build ASS subtitle script preserving RTL Urdu ordering, positioning, and styling."""
+    seg_list = list(segments)
+    resolved_mode = "urdu" if mode == "urdu" else "roman"
+    has_rtl = resolved_mode == "urdu" and any(
+        _is_rtl_text(str(s.get("text_urdu", "") if isinstance(s, dict) else s.text_urdu)) for s in seg_list
+    )
+    ass_font = _resolve_export_font(font_family, is_rtl=has_rtl)
+    # Scale browser preview px size cleanly relative to video height (720p baseline)
+    scaled_size = max(18, int(round(max(12, min(72, font_size)) * (video_height / 480.0))))
+    alignment = {"top": 8, "center": 5, "bottom": 2}.get(position, 2)
+    margin_v = max(24, int(round(video_height * (0.04 if position == "center" else 0.075))))
+    margin_h = max(28, int(round(video_width * 0.05)))
+    primary_color = _ass_color(color)
+
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {video_width}",
+        f"PlayResY: {video_height}",
+        "ScaledBorderAndShadow: yes",
+        "WrapStyle: 2",
+        "",
+        "[V4+ Styles]",
+        (
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+            "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+            "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+        ),
+        (
+            f"Style: Default,{ass_font},{scaled_size},{primary_color},&H00FFFFFF,&H00000000,"
+            f"&H80000000,1,0,0,0,100,100,0,0,1,2.6,1.2,{alignment},{margin_h},{margin_h},{margin_v},-1"
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    max_chars = 34 if video_width < video_height else 42
+    for seg in seg_list:
+        if isinstance(seg, dict):
+            start = float(seg.get("start_sec", 0.0))
+            end = float(seg.get("end_sec", 0.0))
+            raw_text = str(seg.get("text_urdu" if resolved_mode == "urdu" else "text_roman", "")).strip()
+        else:
+            start = float(seg.start_sec)
+            end = float(seg.end_sec)
+            raw_text = str(seg.text_urdu if resolved_mode == "urdu" else seg.text_roman).strip()
+        if not raw_text or not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            continue
+
+        wrapped = wrap_subtitle_lines(raw_text, max_chars_per_line=max_chars, max_lines=2)
+        seg_rtl = _is_rtl_text(wrapped)
+        mark = _RTL_RLM if seg_rtl else _LTR_LRM
+        ass_lines = [mark + _ass_escape(line) for line in wrapped.split("\n") if line.strip()]
+        text_payload = r"\N".join(ass_lines)
+        lines.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text_payload}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _stage_export_fonts(target_dir: Path, custom_fonts_dir: Path | None = None) -> Path | None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for src_dir in (_PACKAGED_FONTS_DIR, custom_fonts_dir):
+        if not src_dir or not src_dir.is_dir():
+            continue
+        for item in src_dir.iterdir():
+            if item.is_file() and item.suffix.lower() in ALLOWED_FONT_EXTS:
+                shutil.copy2(item, target_dir / item.name)
+                count += 1
+    return target_dir if count > 0 else None
+
+
+def render_captioned_video(
+    input_path: Path,
+    ass_content: str,
+    output_path: Path,
+    *,
+    ffmpeg_binary: str = "ffmpeg",
+    custom_fonts_dir: Path | None = None,
+) -> None:
+    """Burn styled ASS subtitles into an H.264/AAC MP4 video via FFmpeg."""
+    work_dir = output_path.parent
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ass_path = work_dir / "subtitles.ass"
+    ass_path.write_text(ass_content, encoding="utf-8-sig")
+
+    staged_fonts = _stage_export_fonts(work_dir / "fonts", custom_fonts_dir=custom_fonts_dir)
+    subtitle_filter = f"ass=filename='{_filter_path(ass_path)}'"
+    if staged_fonts is not None:
+        subtitle_filter += f":fontsdir='{_filter_path(staged_fonts)}'"
+
+    cmd = [
+        ffmpeg_binary,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-vf",
+        subtitle_filter,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        "-y",
+        str(output_path),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=1800)
+    except FileNotFoundError as exc:
+        raise CaptionProcessingError("FFmpeg is not installed or configured for video export.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CaptionProcessingError("Video export timed out.") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise CaptionProcessingError(f"Video export failed{': ' + detail if detail else ''}") from exc
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise CaptionProcessingError("Video export produced no output file.")
 
 
 def _run_caption_job(video_id: int, video_path_str: str, speaking_language: str = "urdu_english_mix"):
@@ -1417,6 +1675,128 @@ def export_captions(
         content=content,
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="pakcut-video-{video_id}.{format}"'},
+    )
+
+
+class VideoExportRequest(BaseModel):
+    mode: Literal["roman", "urdu", "english"] | None = None
+    font_family: str | None = Field(default=None, max_length=120)
+    font_size: int | None = Field(default=None, ge=12, le=72)
+    color: str | None = Field(default=None, max_length=32)
+    position: Literal["top", "center", "bottom"] | None = None
+
+
+def _handle_export_video(
+    video_id: int,
+    current_user: User,
+    db: Session,
+    *,
+    mode: str | None = None,
+    font_family: str | None = None,
+    font_size: int | None = None,
+    color: str | None = None,
+    position: str | None = None,
+) -> FileResponse:
+    video = db.query(Video).filter(Video.id == video_id, Video.owner_id == current_user.id).first()
+    if not video:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+
+    input_path = get_upload_dir() / video.stored_filename
+    if not input_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source video file missing")
+
+    segs = (
+        db.query(CaptionSegment)
+        .filter(CaptionSegment.video_id == video_id)
+        .order_by(CaptionSegment.start_sec.asc())
+        .all()
+    )
+    if not segs:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generate captions before exporting video")
+
+    saved_style = db.query(CaptionStyle).filter(CaptionStyle.video_id == video_id).first()
+    resolved_mode = mode or (saved_style.language_mode if saved_style else "roman")
+    resolved_font = font_family or (saved_style.font_family if saved_style else "Inter")
+    resolved_size = font_size or (saved_style.font_size if saved_style else 24)
+    resolved_color = color or (saved_style.color if saved_style else "#FFFFFF")
+    resolved_pos = position or (saved_style.position if saved_style else "bottom")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"pakcut-export-{video_id}-"))
+    try:
+        width, height = probe_video_dimensions(input_path)
+        ass_content = build_ass_subtitles(
+            segs,
+            mode=resolved_mode,
+            font_family=resolved_font,
+            font_size=resolved_size,
+            color=resolved_color,
+            position=resolved_pos,
+            video_width=width,
+            video_height=height,
+        )
+        output_path = tmp_dir / f"pakcut-captioned-{video_id}.mp4"
+        render_captioned_video(
+            input_path,
+            ass_content,
+            output_path,
+            custom_fonts_dir=get_fonts_dir(),
+        )
+    except CaptionProcessingError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.exception("Unexpected error during captioned video export video_id=%s", video_id)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Captioned video export failed")
+
+    return FileResponse(
+        path=output_path,
+        media_type="video/mp4",
+        filename=f"pakcut-captioned-{video_id}.mp4",
+        background=BackgroundTask(shutil.rmtree, tmp_dir, True),
+    )
+
+
+@router.get("/api/videos/{video_id}/export-video")
+def export_video_get(
+    video_id: int,
+    mode: Literal["roman", "urdu", "english"] | None = Query(None),
+    font_family: str | None = Query(None, max_length=120),
+    font_size: int | None = Query(None, ge=12, le=72),
+    color: str | None = Query(None, max_length=32),
+    position: Literal["top", "center", "bottom"] | None = Query(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return _handle_export_video(
+        video_id,
+        current_user,
+        db,
+        mode=mode,
+        font_family=font_family,
+        font_size=font_size,
+        color=color,
+        position=position,
+    )
+
+
+@router.post("/api/videos/{video_id}/export-video")
+def export_video_post(
+    video_id: int,
+    payload: VideoExportRequest | None = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    opts = payload or VideoExportRequest()
+    return _handle_export_video(
+        video_id,
+        current_user,
+        db,
+        mode=opts.mode,
+        font_family=opts.font_family,
+        font_size=opts.font_size,
+        color=opts.color,
+        position=opts.position,
     )
 
 

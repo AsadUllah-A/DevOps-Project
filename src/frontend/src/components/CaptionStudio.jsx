@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 
 const STYLE_PRESETS = [
+  { name: 'PakCut Green', font_family: 'sans-serif', font_size: 26, color: '#22C55E', position: 'bottom' },
   { name: 'Classic White', font_family: 'sans-serif', font_size: 24, color: '#FFFFFF', position: 'bottom' },
-  { name: 'PakCut Emerald', font_family: 'sans-serif', font_size: 26, color: '#34D399', position: 'bottom' },
   { name: 'Cinema Gold', font_family: 'serif', font_size: 28, color: '#FACC15', position: 'bottom' },
   { name: 'Nastaliq Urdu', font_family: 'Noto Nastaliq Urdu, sans-serif', font_size: 28, color: '#FFFFFF', position: 'bottom' },
 ];
@@ -23,7 +23,6 @@ export default function CaptionStudio({
   captionStatus,
   captionProgress,
   captionError,
-  captionModel,
   speakingLanguage,
   setSpeakingLanguage,
   segments,
@@ -35,6 +34,7 @@ export default function CaptionStudio({
   setFontName,
   savingSegmentId,
   savedSegmentId,
+  exportingVideo,
   onClose,
   onGenerate,
   onSegmentChange,
@@ -44,6 +44,7 @@ export default function CaptionStudio({
   onSaveStyle,
   onFontUpload,
   onExport,
+  onExportVideo,
 }) {
   const [inspectorTab, setInspectorTab] = useState('captions');
   const [cueFilter, setCueFilter] = useState('');
@@ -58,6 +59,7 @@ export default function CaptionStudio({
   const [addingCue, setAddingCue] = useState(false);
 
   const isGenerating = captionStatus === 'pending' || captionStatus === 'processing';
+  const canExport = captionStatus === 'done' && segments.length > 0;
 
   const activeSegment = useMemo(
     () => segments.find((s) => currentTime >= s.start_sec && currentTime <= s.end_sec) || null,
@@ -128,16 +130,15 @@ export default function CaptionStudio({
       <div className="studio-topbar">
         <div className="studio-title-group">
           <button type="button" className="btn-secondary" onClick={onClose}>
-            &larr; Close Studio
+            &larr; Back to Videos
           </button>
           <div>
             <div className="studio-title-row">
               <h3>{video.title}</h3>
-              <span className="model-badge">{captionModel || 'openai/whisper-small'}</span>
+              <span className="model-badge">Edit Studio</span>
             </div>
             <div className="video-sub">
-              {video.original_filename} &bull; Status: <strong>{captionStatus}</strong> &bull;{' '}
-              {segments.length} cues
+              {video.original_filename} &bull; {segments.length} caption segments
             </div>
           </div>
         </div>
@@ -145,8 +146,16 @@ export default function CaptionStudio({
         <div className="export-actions">
           <button
             type="button"
+            className="btn-primary"
+            disabled={!canExport || exportingVideo}
+            onClick={onExportVideo}
+          >
+            {exportingVideo ? 'Exporting Video...' : 'Export Video'}
+          </button>
+          <button
+            type="button"
             className="btn-secondary"
-            disabled={segments.length === 0}
+            disabled={!canExport}
             onClick={() => onExport('srt')}
           >
             Export .SRT
@@ -154,7 +163,7 @@ export default function CaptionStudio({
           <button
             type="button"
             className="btn-secondary"
-            disabled={segments.length === 0}
+            disabled={!canExport}
             onClick={() => onExport('vtt')}
           >
             Export .VTT
@@ -166,7 +175,7 @@ export default function CaptionStudio({
         <div className="progress-panel" role="status" aria-live="polite">
           <div className="progress-header">
             <span>
-              Transcribing with <strong>OpenAI Whisper Small</strong> ({speakingLanguage.replaceAll('_', ' ')})...
+              Analyzing video audio &amp; generating captions ({speakingLanguage.replaceAll('_', ' ')})...
             </span>
             <span className="mono-val">{Math.max(5, captionProgress || 5)}%</span>
           </div>
@@ -197,7 +206,7 @@ export default function CaptionStudio({
             onChange={(e) => setSpeakingLanguage(e.target.value)}
             disabled={isGenerating}
           >
-            <option value="urdu_english_mix">Urdu + English Mix</option>
+            <option value="urdu_english_mix">Auto (Urdu &amp; English Mix)</option>
             <option value="urdu">Urdu</option>
             <option value="english">English</option>
           </select>
@@ -380,10 +389,15 @@ export default function CaptionStudio({
 
               {segments.length === 0 ? (
                 <div className="empty-box">
-                  <strong>No caption segments yet.</strong>
+                  <strong>
+                    {captionStatus === 'done'
+                      ? 'No speech detected in this video audio.'
+                      : 'No captions generated yet.'}
+                  </strong>
                   <p className="muted-text">
-                    Select your spoken language above and click &ldquo;Generate Captions&rdquo; to
-                    transcribe with OpenAI Whisper Small.
+                    {captionStatus === 'done'
+                      ? 'You can still add captions manually using "+ Add Cue" or upload a clip with spoken dialogue.'
+                      : 'Select the language spoken in your video above and click "Generate Captions" to analyze the audio.'}
                   </p>
                 </div>
               ) : filteredSegments.length === 0 ? (

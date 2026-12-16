@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 
+const CURRENT_YEAR = new Date().getFullYear();
+
 export default function Footer() {
   const [version, setVersion] = useState('v1.0.2');
 
@@ -15,8 +17,22 @@ export default function Footer() {
   return (
     <footer className="app-footer">
       <div className="footer-inner">
-        <span>PakCut Studio &bull; Powered by OpenAI Whisper Small</span>
-        <strong className="version-pill">App Version: {version}</strong>
+        <div className="footer-brand-col">
+          <div className="brand-group">
+            <img src="/logo.png" alt="PakCut Logo" className="brand-logo sm" />
+            <div className="brand">
+              Pak<span>Cut</span>
+            </div>
+          </div>
+          <p className="muted-text">
+            Smart Video Captioning &amp; Export Studio for Digital Creators.
+          </p>
+        </div>
+
+        <div className="footer-meta">
+          <span>&copy; {CURRENT_YEAR} PakCut &bull; All rights reserved</span>
+          <strong className="version-pill">App Version: {version}</strong>
+        </div>
       </div>
     </footer>
   );

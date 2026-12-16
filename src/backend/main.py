@@ -20,6 +20,7 @@ from auth import (  # noqa: E402
     verify_password,
 )
 from captions import router as captions_router  # noqa: E402
+from captions import warmup_whisper_small_async  # noqa: E402
 from database import Base, engine, get_db  # noqa: E402
 from models import User  # noqa: E402
 from observability import ObservabilityMiddleware, metrics_response  # noqa: E402
@@ -32,6 +33,7 @@ async def lifespan(app: FastAPI):
     get_jwt_secret()
     if os.getenv("SKIP_DB_INIT") != "true":
         Base.metadata.create_all(bind=engine)
+        warmup_whisper_small_async()
     yield
 
 

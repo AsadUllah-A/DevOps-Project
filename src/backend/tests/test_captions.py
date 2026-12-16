@@ -251,3 +251,59 @@ def test_corrupt_video_sets_failed_status_without_fake_captions(tmp_path, monkey
     assert body["status"] == "failed"
     assert body["segments"] == []
     assert body["error"]
+
+
+def test_build_ass_subtitles_and_video_export_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+
+    ass_urdu = captions.build_ass_subtitles(
+        [{"start_sec": 0.0, "end_sec": 2.5, "text_urdu": "السلام علیکم دوستو", "text_roman": "Assalam alaikum"}],
+        mode="urdu",
+        font_family="Noto Nastaliq Urdu, sans-serif",
+        font_size=26,
+        color="#22C55E",
+        position="bottom",
+        video_width=1280,
+        video_height=720,
+    )
+    assert "Style: Default,Noto Sans Arabic" in ass_urdu
+    assert "&H005EC522" in ass_urdu
+    assert ",-1\n" in ass_urdu
+    assert "\u200fالسلام علیکم دوستو" in ass_urdu
+
+    headers = _auth_headers("export@pakcut.pk", "Exporter")
+    up = client.post(
+        "/api/videos",
+        headers=headers,
+        data={"title": "Export Clip"},
+        files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+    )
+    video_id = up.json()["id"]
+
+    # Exporting before captions exist returns 404
+    no_caps = client.post(f"/api/videos/{video_id}/export-video", headers=headers)
+    assert no_caps.status_code == 404
+
+    seg = client.post(
+        f"/api/videos/{video_id}/captions/segments",
+        headers=headers,
+        json={"start_sec": 0.0, "end_sec": 2.0, "text_urdu": "خوش آمدید", "text_roman": "Welcome to PakCut"},
+    )
+    assert seg.status_code == 201
+
+    monkeypatch.setattr(captions, "probe_video_dimensions", lambda path: (1280, 720))
+
+    def fake_render(input_path, ass_content, output_path, **kwargs):
+        assert "Welcome to PakCut" in ass_content
+        output_path.write_bytes(b"ftypmp4-rendered")
+
+    monkeypatch.setattr(captions, "render_captioned_video", fake_render)
+
+    exp = client.post(
+        f"/api/videos/{video_id}/export-video",
+        headers=headers,
+        json={"mode": "roman", "color": "#22C55E", "position": "bottom"},
+    )
+    assert exp.status_code == 200
+    assert exp.headers["content-type"].startswith("video/mp4")
+    assert exp.content == b"ftypmp4-rendered"

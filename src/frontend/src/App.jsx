@@ -3,6 +3,9 @@ import AuthScreen from './components/AuthScreen';
 import CaptionStudio from './components/CaptionStudio';
 import Dashboard from './components/Dashboard';
 import Footer from './components/Footer';
+import HomePage from './components/HomePage';
+import Navbar from './components/Navbar';
+import UploadPage from './components/UploadPage';
 import './App.css';
 
 const DEFAULT_STYLE = {
@@ -16,6 +19,8 @@ const DEFAULT_STYLE = {
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('pakcut_token') || '');
   const [user, setUser] = useState(null);
+  const [publicView, setPublicView] = useState('home');
+  const [appPage, setAppPage] = useState('dashboard');
   const [authMode, setAuthMode] = useState('login');
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -33,7 +38,6 @@ export default function App() {
   const [captionStatus, setCaptionStatus] = useState('idle');
   const [captionProgress, setCaptionProgress] = useState(0);
   const [captionError, setCaptionError] = useState('');
-  const [captionModel, setCaptionModel] = useState('openai/whisper-small');
   const [speakingLanguage, setSpeakingLanguage] = useState('urdu_english_mix');
   const [segments, setSegments] = useState([]);
   const [currentTime, setCurrentTime] = useState(0);
@@ -43,12 +47,15 @@ export default function App() {
   const [fontName, setFontName] = useState('');
   const [savingSegmentId, setSavingSegmentId] = useState(null);
   const [savedSegmentId, setSavedSegmentId] = useState(null);
+  const [exportingVideo, setExportingVideo] = useState(false);
   const videoRef = useRef(null);
 
   const logout = useCallback(() => {
     localStorage.removeItem('pakcut_token');
     setToken('');
     setUser(null);
+    setPublicView('home');
+    setAppPage('dashboard');
     setVideos([]);
     setSelectedVideo(null);
     setSegments([]);
@@ -115,7 +122,6 @@ export default function App() {
           setCaptionStatus(nextStatus);
           setCaptionProgress(Number(data.progress || 0));
           setCaptionError(data.error || '');
-          if (data.model) setCaptionModel(data.model);
           if (data.speaking_language) setSpeakingLanguage(data.speaking_language);
           setSegments(Array.isArray(data.segments) ? data.segments : []);
           setVideos((prev) =>
@@ -149,6 +155,19 @@ export default function App() {
     setCurrentTime(0);
     setCaptionError('');
     setSelectedVideo(video);
+    setAppPage('studio');
+  }, []);
+
+  const handleGoToDashboard = useCallback(() => {
+    setSelectedVideo(null);
+    setError('');
+    setAppPage('dashboard');
+  }, []);
+
+  const handleGoToVideos = useCallback(() => {
+    setSelectedVideo(null);
+    setError('');
+    setAppPage('videos');
   }, []);
 
   useEffect(() => {
@@ -162,6 +181,19 @@ export default function App() {
     const timer = setTimeout(() => setNotice(''), 3500);
     return () => clearTimeout(timer);
   }, [notice]);
+
+  const handleNavigatePublic = useCallback((view) => {
+    setError('');
+    if (view === 'register') {
+      setAuthMode('register');
+      setPublicView('register');
+    } else if (view === 'login') {
+      setAuthMode('login');
+      setPublicView('login');
+    } else {
+      setPublicView('home');
+    }
+  }, []);
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
@@ -194,6 +226,7 @@ export default function App() {
       localStorage.setItem('pakcut_token', loginData.access_token);
       setToken(loginData.access_token);
       setUser(loginData.user);
+      setAppPage('dashboard');
     } catch (err) {
       setError(err.message);
     } finally {
@@ -227,6 +260,7 @@ export default function App() {
       setFile(null);
       setNotice(`Uploaded "${data.title}" successfully.`);
       loadVideos();
+      handleSelectVideo(data);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -248,6 +282,7 @@ export default function App() {
       if (selectedVideo?.id === videoId) {
         setSelectedVideo(null);
         setSegments([]);
+        setAppPage('videos');
       }
       setNotice('Video deleted.');
       loadVideos();
@@ -415,6 +450,17 @@ export default function App() {
     }
   };
 
+  const triggerDownload = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExport = async (format) => {
     if (!selectedVideo) return;
     setError('');
@@ -429,136 +475,217 @@ export default function App() {
         throw new Error(data.detail || `Could not export .${format} captions`);
       }
       const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `pakcut-video-${selectedVideo.id}.${format}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      triggerDownload(blob, `pakcut-video-${selectedVideo.id}.${format}`);
       setNotice(`Exported ${format.toUpperCase()} subtitles.`);
     } catch (err) {
       setError(err.message);
     }
   };
 
+  const handleExportVideo = async () => {
+    if (!selectedVideo) return;
+    setError('');
+    setNotice('');
+    setExportingVideo(true);
+    try {
+      const res = await fetch(`/api/videos/${selectedVideo.id}/export-video`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          mode: style.language_mode || 'roman',
+          font_family: style.font_family,
+          font_size: style.font_size,
+          color: style.color,
+          position: style.position,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || 'Could not export captioned video');
+      }
+      const blob = await res.blob();
+      triggerDownload(blob, `pakcut-captioned-${selectedVideo.id}.mp4`);
+      setNotice('Exported captioned MP4 video successfully.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExportingVideo(false);
+    }
+  };
+
   return (
     <div className="app-shell">
-      <header className="nav">
-        <div className="nav-inner">
-          <div className="brand-group">
-            <span className="brand-mark" aria-hidden="true">
-              PK
-            </span>
-            <div>
-              <div className="brand">
-                Pak<span>Cut</span> Studio
-              </div>
-              <div className="brand-sub">Desi AI Video &amp; Caption Studio</div>
-            </div>
-          </div>
+      {!user ? (
+        <>
+          <Navbar publicView={publicView} onNavigate={handleNavigatePublic} />
 
-          {user && (
-            <div className="nav-user">
-              <span className="user-pill">Salam, {user.display_name}</span>
-              <button type="button" className="btn-secondary" onClick={logout}>
+          <main className="main-content">
+            {error && (
+              <div className="banner-error" role="alert">
+                <span>{error}</span>
+                <button
+                  type="button"
+                  className="ghost-inline-btn"
+                  onClick={() => setError('')}
+                  aria-label="Dismiss error"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {publicView === 'home' ? (
+              <HomePage onGoToLogin={() => handleNavigatePublic('login')} />
+            ) : (
+              <AuthScreen
+                mode={authMode}
+                onSwitchMode={(next) => handleNavigatePublic(next)}
+                onBackHome={() => handleNavigatePublic('home')}
+                email={email}
+                setEmail={setEmail}
+                displayName={displayName}
+                setDisplayName={setDisplayName}
+                password={password}
+                setPassword={setPassword}
+                loading={loading}
+                onSubmit={handleAuthSubmit}
+              />
+            )}
+          </main>
+
+          <Footer />
+        </>
+      ) : (
+        <div className="workspace-shell">
+          <aside className="workspace-sidebar" aria-label="Workspace sidebar">
+            <div className="sidebar-top">
+              <button
+                type="button"
+                className="sidebar-brand brand-btn"
+                onClick={handleGoToDashboard}
+              >
+                <img src="/logo.png" alt="PakCut Logo" className="brand-logo" />
+                <span className="brand">
+                  Pak<span>Cut</span>
+                </span>
+              </button>
+
+              <div className="sidebar-section-label">WORKSPACE</div>
+              <nav className="sidebar-nav" aria-label="Workspace navigation">
+                <button
+                  type="button"
+                  className={`sidebar-link ${appPage === 'dashboard' ? 'active' : ''}`}
+                  onClick={handleGoToDashboard}
+                >
+                  Dashboard
+                </button>
+                <button
+                  type="button"
+                  className={`sidebar-link ${appPage === 'videos' ? 'active' : ''}`}
+                  onClick={handleGoToVideos}
+                >
+                  My Videos ({videos.length})
+                </button>
+              </nav>
+            </div>
+
+            <div className="sidebar-user">
+              <div className="sidebar-user-info">
+                <span className="sidebar-avatar" aria-hidden="true">
+                  {(user.display_name || 'U').slice(0, 2).toUpperCase()}
+                </span>
+                <div>
+                  <strong>Salam, {user.display_name}</strong>
+                  <span className="muted-text">Creator Studio</span>
+                </div>
+              </div>
+              <button type="button" className="btn-secondary btn-sm" onClick={logout}>
                 Logout
               </button>
             </div>
-          )}
+          </aside>
+
+          <div className="workspace-body">
+            <main className="main-content workspace-main">
+              {error && (
+                <div className="banner-error" role="alert">
+                  <span>{error}</span>
+                  <button
+                    type="button"
+                    className="ghost-inline-btn"
+                    onClick={() => setError('')}
+                    aria-label="Dismiss error"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              {notice && (
+                <div className="banner-success" role="status">
+                  <span>{notice}</span>
+                </div>
+              )}
+
+              {appPage === 'videos' ? (
+                <Dashboard
+                  videos={videos}
+                  onGoToUpload={handleGoToDashboard}
+                  onSelectVideo={handleSelectVideo}
+                  onDeleteVideo={handleDeleteVideo}
+                />
+              ) : appPage === 'studio' && selectedVideo ? (
+                <CaptionStudio
+                  video={selectedVideo}
+                  token={token}
+                  videoRef={videoRef}
+                  currentTime={currentTime}
+                  setCurrentTime={setCurrentTime}
+                  captionStatus={captionStatus}
+                  captionProgress={captionProgress}
+                  captionError={captionError}
+                  speakingLanguage={speakingLanguage}
+                  setSpeakingLanguage={setSpeakingLanguage}
+                  segments={segments}
+                  style={style}
+                  fonts={fonts}
+                  fontFile={fontFile}
+                  setFontFile={setFontFile}
+                  fontName={fontName}
+                  setFontName={setFontName}
+                  savingSegmentId={savingSegmentId}
+                  savedSegmentId={savedSegmentId}
+                  exportingVideo={exportingVideo}
+                  onClose={handleGoToVideos}
+                  onGenerate={handleGenerateCaptions}
+                  onSegmentChange={handleSegmentChange}
+                  onSaveSegment={handleSaveSegment}
+                  onAddSegment={handleAddSegment}
+                  onDeleteSegment={handleDeleteSegment}
+                  onSaveStyle={handleSaveStyle}
+                  onFontUpload={handleFontUpload}
+                  onExport={handleExport}
+                  onExportVideo={handleExportVideo}
+                />
+              ) : (
+                <UploadPage
+                  title={title}
+                  setTitle={setTitle}
+                  file={file}
+                  setFile={setFile}
+                  uploading={uploading}
+                  onUpload={handleUpload}
+                />
+              )}
+            </main>
+
+            <Footer />
+          </div>
         </div>
-      </header>
-
-      <main className="main-content">
-        {error && (
-          <div className="banner-error" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              className="ghost-inline-btn"
-              onClick={() => setError('')}
-              aria-label="Dismiss error"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
-        {notice && (
-          <div className="banner-success" role="status">
-            <span>{notice}</span>
-          </div>
-        )}
-
-        {!user ? (
-          <AuthScreen
-            authMode={authMode}
-            setAuthMode={setAuthMode}
-            email={email}
-            setEmail={setEmail}
-            displayName={displayName}
-            setDisplayName={setDisplayName}
-            password={password}
-            setPassword={setPassword}
-            loading={loading}
-            onSubmit={handleAuthSubmit}
-            onClearError={() => setError('')}
-          />
-        ) : (
-          <div className="workspace-stack">
-            {selectedVideo && (
-              <CaptionStudio
-                video={selectedVideo}
-                token={token}
-                videoRef={videoRef}
-                currentTime={currentTime}
-                setCurrentTime={setCurrentTime}
-                captionStatus={captionStatus}
-                captionProgress={captionProgress}
-                captionError={captionError}
-                captionModel={captionModel}
-                speakingLanguage={speakingLanguage}
-                setSpeakingLanguage={setSpeakingLanguage}
-                segments={segments}
-                style={style}
-                fonts={fonts}
-                fontFile={fontFile}
-                setFontFile={setFontFile}
-                fontName={fontName}
-                setFontName={setFontName}
-                savingSegmentId={savingSegmentId}
-                savedSegmentId={savedSegmentId}
-                onClose={() => setSelectedVideo(null)}
-                onGenerate={handleGenerateCaptions}
-                onSegmentChange={handleSegmentChange}
-                onSaveSegment={handleSaveSegment}
-                onAddSegment={handleAddSegment}
-                onDeleteSegment={handleDeleteSegment}
-                onSaveStyle={handleSaveStyle}
-                onFontUpload={handleFontUpload}
-                onExport={handleExport}
-              />
-            )}
-
-            <Dashboard
-              videos={videos}
-              title={title}
-              setTitle={setTitle}
-              file={file}
-              setFile={setFile}
-              uploading={uploading}
-              onUpload={handleUpload}
-              onSelectVideo={handleSelectVideo}
-              onDeleteVideo={handleDeleteVideo}
-              selectedVideoId={selectedVideo?.id || null}
-              videosLoading={false}
-            />
-          </div>
-        )}
-      </main>
-
-      <Footer />
+      )}
     </div>
   );
 }

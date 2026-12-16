@@ -3,6 +3,9 @@ kind: Ingress
 metadata:
   name: pakcut
   namespace: pakcut
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "60m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
 spec:
   ingressClassName: nginx
   rules:

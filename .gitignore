@@ -4,3 +4,7 @@ __pycache__/
 node_modules/
 .env
 uploads/
+
+docker-compose.override.yml
+
+docker-compose.local.yml

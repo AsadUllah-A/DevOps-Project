@@ -1,8 +1,9 @@
 import { useState } from 'react';
 
 export default function AuthScreen({
-  authMode,
-  setAuthMode,
+  mode,
+  onSwitchMode,
+  onBackHome,
   email,
   setEmail,
   displayName,
@@ -11,82 +12,29 @@ export default function AuthScreen({
   setPassword,
   loading,
   onSubmit,
-  onClearError,
 }) {
   const [showPassword, setShowPassword] = useState(false);
+  const isRegister = mode === 'register';
 
   return (
-    <section className="auth-layout">
-      <div className="auth-hero">
-        <div className="hero-badge">
-          <span className="pulse-dot" />
-          OpenAI Whisper Small &bull; Urdu, Roman Urdu &amp; English
-        </div>
-        <h1 className="hero-title">
-          Captions the way you <span className="accent-text">actually speak.</span>
-        </h1>
-        <p className="hero-subtitle">
-          Transform raw video into synchronized Urdu, Roman Urdu, and English subtitles in
-          seconds. Edit cues visually, apply custom Nastaliq fonts, and export clean SRT &amp; VTT files.
-        </p>
+    <section className="auth-page-wrap" aria-label={isRegister ? 'Register page' : 'Login page'}>
+      <div className="hero-glow" aria-hidden="true" />
 
-        <div className="feature-grid">
-          <div className="feature-chip">
-            <div className="feature-chip-title">Whisper Small AI</div>
-            <p className="feature-chip-desc">
-              Accurate multilingual speech recognition tuned for mixed Urdu-English audio.
+      <div className="card auth-card auth-page-card">
+        <div className="auth-card-top">
+          <img src="/logo.png" alt="PakCut Logo" className="brand-logo" />
+          <div>
+            <h2>{isRegister ? 'Register' : 'Login'}</h2>
+            <p className="muted-text">
+              {isRegister
+                ? 'Create a PakCut account to caption and export your videos.'
+                : 'Sign in to access your videos and caption studio.'}
             </p>
           </div>
-          <div className="feature-chip">
-            <div className="feature-chip-title">Live Cue Studio</div>
-            <p className="feature-chip-desc">
-              Interactive timeline scrubbing, inline timestamp editing, and RTL preview.
-            </p>
-          </div>
-          <div className="feature-chip">
-            <div className="feature-chip-title">One-Click Export</div>
-            <p className="feature-chip-desc">
-              Download properly wrapped, broadcast-ready .SRT and .VTT subtitle tracks.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <div className="card auth-card">
-        <div className="auth-card-header">
-          <h2>{authMode === 'login' ? 'Welcome back' : 'Create studio account'}</h2>
-          <p className="muted-text">
-            {authMode === 'login'
-              ? 'Sign in to access your videos and caption studio.'
-              : 'Get started with PakCut AI Video Captioning.'}
-          </p>
-        </div>
-
-        <div className="segmented-tabs" role="tablist" aria-label="Authentication mode">
-          <button
-            type="button"
-            className={`tab-btn ${authMode === 'login' ? 'active' : ''}`}
-            onClick={() => {
-              setAuthMode('login');
-              onClearError();
-            }}
-          >
-            Login
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${authMode === 'register' ? 'active' : ''}`}
-            onClick={() => {
-              setAuthMode('register');
-              onClearError();
-            }}
-          >
-            Register
-          </button>
         </div>
 
         <form onSubmit={onSubmit} className="stack-form" noValidate>
-          {authMode === 'register' && (
+          {isRegister && (
             <div className="field">
               <label className="field-label" htmlFor="auth-display-name">
                 Display Name
@@ -127,7 +75,7 @@ export default function AuthScreen({
                 placeholder="Password (min 6 chars)"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                autoComplete={isRegister ? 'new-password' : 'current-password'}
               />
               <button
                 type="button"
@@ -141,9 +89,42 @@ export default function AuthScreen({
           </div>
 
           <button type="submit" className="btn-primary btn-block" disabled={loading}>
-            {loading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
+            {loading ? 'Please wait...' : isRegister ? 'Create Account' : 'Sign In'}
           </button>
         </form>
+
+        <div className="auth-switch-footer">
+          {isRegister ? (
+            <>
+              <span className="muted-text">Already have an account?</span>
+              <button
+                type="button"
+                className="btn-secondary btn-block"
+                onClick={() => onSwitchMode('login')}
+              >
+                Login
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="muted-text">Don&rsquo;t have an account?</span>
+              <button
+                type="button"
+                className="btn-secondary btn-block"
+                onClick={() => onSwitchMode('register')}
+              >
+                Register
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="ghost-inline-btn"
+            onClick={onBackHome}
+          >
+            &larr; Back to Home
+          </button>
+        </div>
       </div>
     </section>
   );

@@ -1,7 +1,15 @@
 import os
 from contextlib import asynccontextmanager
 
-from auth import (
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from fastapi import Depends, FastAPI, HTTPException, status  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+
+from auth import (  # noqa: E402
     LoginRequest,
     RegisterRequest,
     UserResponse,
@@ -11,15 +19,12 @@ from auth import (
     hash_password,
     verify_password,
 )
-from captions import router as captions_router
-from database import Base, engine, get_db
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.middleware.cors import CORSMiddleware
-from models import User
-from observability import ObservabilityMiddleware, metrics_response
-from sqlalchemy.orm import Session
-from version import APP_VERSION
-from videos import router as videos_router
+from captions import router as captions_router  # noqa: E402
+from database import Base, engine, get_db  # noqa: E402
+from models import User  # noqa: E402
+from observability import ObservabilityMiddleware, metrics_response  # noqa: E402
+from version import APP_VERSION  # noqa: E402
+from videos import router as videos_router  # noqa: E402
 
 
 @asynccontextmanager

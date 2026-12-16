@@ -3,13 +3,17 @@ import os
 os.environ["SKIP_DB_INIT"] = "true"
 os.environ["DATABASE_URL"] = "sqlite://"
 
-import captions
-from database import Base, get_db
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
-from main import app
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+
+import captions
+from database import Base, get_db
+from main import app
 
 engine = create_engine(
     "sqlite://",
@@ -33,18 +37,92 @@ captions.SessionLocal = TestingSessionLocal
 client = TestClient(app)
 
 
-def test_captions_generation_editing_style_and_fonts(tmp_path, monkeypatch):
-    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
-
+def _auth_headers(email: str, display_name: str = "Captioner") -> dict[str, str]:
     client.post(
         "/api/auth/register",
-        json={"email": "caption@pakcut.pk", "display_name": "Captioner", "password": "secret123"},
+        json={"email": email, "display_name": display_name, "password": "secret123"},
     )
     login = client.post(
         "/api/auth/login",
-        json={"email": "caption@pakcut.pk", "password": "secret123"},
+        json={"email": email, "password": "secret123"},
     )
-    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+def test_whisper_small_enforced_and_tiny_base_rejected():
+    assert captions.resolve_whisper_small_model("openai/whisper-small") == ("small", "openai/whisper-small")
+    assert captions.resolve_whisper_small_model("small") == ("small", "openai/whisper-small")
+    for disallowed in ("tiny", "base", "openai/whisper-tiny", "openai/whisper-base"):
+        with pytest.raises(captions.CaptionProcessingError):
+            captions.resolve_whisper_small_model(disallowed)
+
+
+def test_refine_caption_segments_splits_long_utterance_and_merges_single_word():
+    words = (
+        captions.CaptionWord("آج", 0.0, 0.3),
+        captions.CaptionWord("ہم", 0.3, 0.6),
+        captions.CaptionWord("پاک", 0.6, 0.9),
+        captions.CaptionWord("کٹ", 0.9, 1.2),
+        captions.CaptionWord("میں", 1.2, 1.5),
+        captions.CaptionWord("ویڈیو", 1.5, 1.8),
+        captions.CaptionWord("بنائیں", 1.8, 2.2),
+        captions.CaptionWord("گے۔", 2.2, 2.5),
+        captions.CaptionWord("شکریہ۔", 3.5, 4.0),
+    )
+    raw = [captions.RawSegment(start=0.0, end=4.0, text=" ".join(w.word for w in words), words=words)]
+    refined = captions.refine_caption_segments(raw)
+
+    assert len(refined) == 2
+    assert refined[0].text.endswith("گے۔")
+    assert refined[1].text == "شکریہ۔"
+    assert refined[0].end <= refined[1].start
+
+
+def test_urdu_to_roman_and_subtitle_formats():
+    roman = captions.urdu_to_roman("پاک کٹ میں AI captions")
+    assert "AI captions" in roman
+    assert "mein" in roman
+
+    segs = [
+        {
+            "start_sec": 0.25,
+            "end_sec": 3.5,
+            "text_urdu": "السلام علیکم، خوش آمدید",
+            "text_roman": "Assalam alaikum, welcome to PakCut Studio captions test",
+        }
+    ]
+    srt = captions.format_srt(segs, mode="roman")
+    assert "00:00:00,250 --> 00:00:03,500" in srt
+    assert "\n" in srt.strip().splitlines()[-2] or "PakCut Studio" in srt
+
+    vtt = captions.format_vtt(segs, mode="urdu")
+    assert vtt.startswith("WEBVTT")
+    assert "00:00:00.250 --> 00:00:03.500" in vtt
+    assert "السلام علیکم" in vtt
+
+
+def test_captions_generation_editing_export_style_fonts_and_delete(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        captions,
+        "transcribe_video_file",
+        lambda path, speaking_language="urdu_english_mix", on_progress=None: [
+            {
+                "start_sec": 0.0,
+                "end_sec": 2.5,
+                "text_urdu": "السلام علیکم دوستو",
+                "text_roman": "Assalam alaikum dosto",
+            },
+            {
+                "start_sec": 2.6,
+                "end_sec": 5.0,
+                "text_urdu": "آج ہم نئی ویڈیو بنائیں گے",
+                "text_roman": "aaj hum nayi video banayenge",
+            },
+        ],
+    )
+
+    headers = _auth_headers("caption@pakcut.pk")
 
     up = client.post(
         "/api/videos",
@@ -52,26 +130,64 @@ def test_captions_generation_editing_style_and_fonts(tmp_path, monkeypatch):
         data={"title": "Urdu Clip"},
         files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
     )
+    assert up.status_code == 201
     video_id = up.json()["id"]
 
     # Trigger caption generation
-    gen = client.post(f"/api/videos/{video_id}/captions/generate", headers=headers)
+    gen = client.post(
+        f"/api/videos/{video_id}/captions/generate",
+        headers=headers,
+        json={"speaking_language": "urdu_english_mix", "caption_language": "roman"},
+    )
     assert gen.status_code == 200
+    assert gen.json()["model"] == "openai/whisper-small"
 
     caps = client.get(f"/api/videos/{video_id}/captions", headers=headers)
     assert caps.status_code == 200
+    assert caps.json()["status"] == "done"
     segments = caps.json()["segments"]
-    assert len(segments) >= 1
+    assert len(segments) == 2
 
-    # Edit caption segment
+    # Edit caption segment (text + timestamps) & reject invalid timing
     seg_id = segments[0]["id"]
+    bad_edit = client.put(
+        f"/api/captions/{seg_id}",
+        headers=headers,
+        json={"start_sec": 4.0, "end_sec": 2.0},
+    )
+    assert bad_edit.status_code == 422
+
     edit = client.put(
         f"/api/captions/{seg_id}",
         headers=headers,
-        json={"text_roman": "Edited Roman Urdu Caption"},
+        json={"start_sec": 0.1, "end_sec": 2.4, "text_roman": "Edited Roman Urdu Caption"},
     )
     assert edit.status_code == 200
     assert edit.json()["text_roman"] == "Edited Roman Urdu Caption"
+    assert edit.json()["start_sec"] == 0.1
+
+    # Add & delete a custom cue
+    created_seg = client.post(
+        f"/api/videos/{video_id}/captions/segments",
+        headers=headers,
+        json={"start_sec": 5.2, "end_sec": 7.0, "text_urdu": "شکریہ", "text_roman": "Shukriya"},
+    )
+    assert created_seg.status_code == 201
+    extra_id = created_seg.json()["id"]
+
+    # Export SRT & VTT
+    srt_res = client.get(f"/api/videos/{video_id}/captions/export?format=srt&mode=roman", headers=headers)
+    assert srt_res.status_code == 200
+    assert "Edited Roman Urdu Caption" in srt_res.text
+    assert "00:00:00,100 --> 00:00:02,400" in srt_res.text
+
+    vtt_res = client.get(f"/api/videos/{video_id}/captions/export?format=vtt&mode=urdu", headers=headers)
+    assert vtt_res.status_code == 200
+    assert vtt_res.text.startswith("WEBVTT")
+    assert "شکریہ" in vtt_res.text
+
+    del_seg = client.delete(f"/api/captions/{extra_id}", headers=headers)
+    assert del_seg.status_code == 200
 
     # Update caption style
     style = client.put(
@@ -104,3 +220,34 @@ def test_captions_generation_editing_style_and_fonts(tmp_path, monkeypatch):
     )
     assert good_font.status_code == 201
     assert good_font.json()["name"] == "JameelNoori"
+
+    # Delete video & verify stored file cleanup
+    stored_files = [p for p in Path(tmp_path).iterdir() if p.is_file()]
+    assert len(stored_files) == 1
+    del_vid = client.delete(f"/api/videos/{video_id}", headers=headers)
+    assert del_vid.status_code == 200
+    assert not stored_files[0].exists()
+
+
+def test_corrupt_video_sets_failed_status_without_fake_captions(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    headers = _auth_headers("corrupt@pakcut.pk", "CorruptTester")
+
+    up = client.post(
+        "/api/videos",
+        headers=headers,
+        data={"title": "Corrupt Clip"},
+        files={"file": ("bad.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+    )
+    assert up.status_code == 201
+    video_id = up.json()["id"]
+
+    gen = client.post(f"/api/videos/{video_id}/captions/generate", headers=headers)
+    assert gen.status_code == 200
+
+    caps = client.get(f"/api/videos/{video_id}/captions", headers=headers)
+    assert caps.status_code == 200
+    body = caps.json()
+    assert body["status"] == "failed"
+    assert body["segments"] == []
+    assert body["error"]

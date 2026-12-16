@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import AuthScreen from './components/AuthScreen';
+import CaptionStudio from './components/CaptionStudio';
+import Dashboard from './components/Dashboard';
 import Footer from './components/Footer';
 import './App.css';
+
+const DEFAULT_STYLE = {
+  language_mode: 'roman',
+  font_family: 'Noto Nastaliq Urdu, sans-serif',
+  font_size: 24,
+  color: '#FFFFFF',
+  position: 'bottom',
+};
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('pakcut_token') || '');
@@ -10,6 +21,7 @@ export default function App() {
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
 
   const [videos, setVideos] = useState([]);
@@ -18,20 +30,19 @@ export default function App() {
   const [file, setFile] = useState(null);
   const [uploading, setUploading] = useState(false);
 
-  // Captions, Style & Fonts state (D2-A3)
   const [captionStatus, setCaptionStatus] = useState('idle');
+  const [captionProgress, setCaptionProgress] = useState(0);
+  const [captionError, setCaptionError] = useState('');
+  const [captionModel, setCaptionModel] = useState('openai/whisper-small');
+  const [speakingLanguage, setSpeakingLanguage] = useState('urdu_english_mix');
   const [segments, setSegments] = useState([]);
   const [currentTime, setCurrentTime] = useState(0);
-  const [style, setStyle] = useState({
-    language_mode: 'roman',
-    font_family: 'Noto Nastaliq Urdu, sans-serif',
-    font_size: 24,
-    color: '#FFFFFF',
-    position: 'bottom',
-  });
+  const [style, setStyle] = useState(DEFAULT_STYLE);
   const [fonts, setFonts] = useState([]);
   const [fontFile, setFontFile] = useState(null);
   const [fontName, setFontName] = useState('');
+  const [savingSegmentId, setSavingSegmentId] = useState(null);
+  const [savedSegmentId, setSavedSegmentId] = useState(null);
   const videoRef = useRef(null);
 
   const logout = useCallback(() => {
@@ -40,6 +51,8 @@ export default function App() {
     setUser(null);
     setVideos([]);
     setSelectedVideo(null);
+    setSegments([]);
+    setNotice('');
   }, []);
 
   useEffect(() => {
@@ -54,7 +67,9 @@ export default function App() {
     if (!token) return;
     fetch('/api/videos', { headers: { Authorization: `Bearer ${token}` } })
       .then((res) => (res.ok ? res.json() : []))
-      .then((data) => setVideos(data))
+      .then((data) => {
+        if (Array.isArray(data)) setVideos(data);
+      })
       .catch(() => {});
   }, [token]);
 
@@ -63,6 +78,7 @@ export default function App() {
     fetch('/api/fonts', { headers: { Authorization: `Bearer ${token}` } })
       .then((res) => (res.ok ? res.json() : []))
       .then(async (list) => {
+        if (!Array.isArray(list)) return;
         setFonts(list);
         for (const f of list) {
           try {
@@ -94,10 +110,21 @@ export default function App() {
       })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
-          if (data) {
-            setCaptionStatus(data.status || 'idle');
-            setSegments(data.segments || []);
-          }
+          if (!data) return;
+          const nextStatus = data.status || 'idle';
+          setCaptionStatus(nextStatus);
+          setCaptionProgress(Number(data.progress || 0));
+          setCaptionError(data.error || '');
+          if (data.model) setCaptionModel(data.model);
+          if (data.speaking_language) setSpeakingLanguage(data.speaking_language);
+          setSegments(Array.isArray(data.segments) ? data.segments : []);
+          setVideos((prev) =>
+            prev.map((v) =>
+              v.id === videoId && v.caption_status !== nextStatus
+                ? { ...v, caption_status: nextStatus }
+                : v
+            )
+          );
         })
         .catch(() => {});
 
@@ -118,15 +145,28 @@ export default function App() {
     loadCaptionsAndStyle(selectedVideo.id);
   }, [selectedVideo, loadCaptionsAndStyle]);
 
+  const handleSelectVideo = useCallback((video) => {
+    setCurrentTime(0);
+    setCaptionError('');
+    setSelectedVideo(video);
+  }, []);
+
   useEffect(() => {
     if (!selectedVideo || (captionStatus !== 'pending' && captionStatus !== 'processing')) return;
-    const timer = setInterval(() => loadCaptionsAndStyle(selectedVideo.id), 2000);
+    const timer = setInterval(() => loadCaptionsAndStyle(selectedVideo.id), 1500);
     return () => clearInterval(timer);
   }, [selectedVideo, captionStatus, loadCaptionsAndStyle]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(''), 3500);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     if (!email || !password || (authMode === 'register' && !displayName)) {
       setError('Please fill in all required fields.');
       return;
@@ -164,10 +204,11 @@ export default function App() {
   const handleUpload = async (e) => {
     e.preventDefault();
     if (!file) {
-      setError('Please choose an mp4, mov, or webm file.');
+      setError('Please choose an mp4, mov, webm, or mkv file.');
       return;
     }
     setError('');
+    setNotice('');
     setUploading(true);
     try {
       const formData = new FormData();
@@ -184,6 +225,7 @@ export default function App() {
 
       setTitle('');
       setFile(null);
+      setNotice(`Uploaded "${data.title}" successfully.`);
       loadVideos();
     } catch (err) {
       setError(err.message);
@@ -192,18 +234,64 @@ export default function App() {
     }
   };
 
+  const handleDeleteVideo = async (videoId) => {
+    setError('');
+    try {
+      const res = await fetch(`/api/videos/${videoId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || 'Could not delete video');
+      }
+      if (selectedVideo?.id === videoId) {
+        setSelectedVideo(null);
+        setSegments([]);
+      }
+      setNotice('Video deleted.');
+      loadVideos();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
   const handleGenerateCaptions = async () => {
     if (!selectedVideo) return;
     setError('');
+    setCaptionError('');
     setCaptionStatus('pending');
-    const res = await fetch(`/api/videos/${selectedVideo.id}/captions/generate`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      loadCaptionsAndStyle(selectedVideo.id);
-    } else {
-      setError('Failed to start caption generation');
+    setCaptionProgress(5);
+    const captionMode =
+      speakingLanguage === 'english'
+        ? 'english'
+        : style.language_mode === 'urdu'
+          ? 'urdu'
+          : 'roman';
+
+    try {
+      const res = await fetch(`/api/videos/${selectedVideo.id}/captions/generate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          speaking_language: speakingLanguage,
+          caption_language: captionMode,
+        }),
+      });
+      if (res.ok) {
+        loadCaptionsAndStyle(selectedVideo.id);
+        loadVideos();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setCaptionStatus('failed');
+        setError(data.detail || 'Failed to start caption generation');
+      }
+    } catch {
+      setCaptionStatus('failed');
+      setError('Network error starting caption generation');
     }
   };
 
@@ -214,15 +302,78 @@ export default function App() {
   };
 
   const handleSaveSegment = async (seg) => {
-    const res = await fetch(`/api/captions/${seg.id}`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ text_urdu: seg.text_urdu, text_roman: seg.text_roman }),
-    });
-    if (!res.ok) setError('Could not save caption edit');
+    setError('');
+    setSavingSegmentId(seg.id);
+    try {
+      const res = await fetch(`/api/captions/${seg.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          start_sec: seg.start_sec,
+          end_sec: seg.end_sec,
+          text_urdu: seg.text_urdu,
+          text_roman: seg.text_roman,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || 'Could not save caption edit');
+      }
+      setSavedSegmentId(seg.id);
+      setTimeout(() => {
+        setSavedSegmentId((prev) => (prev === seg.id ? null : prev));
+      }, 2000);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSavingSegmentId(null);
+    }
+  };
+
+  const handleAddSegment = async (payload) => {
+    if (!selectedVideo) return false;
+    setError('');
+    try {
+      const res = await fetch(`/api/videos/${selectedVideo.id}/captions/segments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || 'Could not create caption cue');
+      }
+      const created = await res.json();
+      setSegments((prev) =>
+        [...prev, created].sort((a, b) => a.start_sec - b.start_sec)
+      );
+      setNotice('Caption cue added.');
+      return true;
+    } catch (err) {
+      setError(err.message);
+      return false;
+    }
+  };
+
+  const handleDeleteSegment = async (segId) => {
+    setError('');
+    try {
+      const res = await fetch(`/api/captions/${segId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error('Could not delete caption cue');
+      setSegments((prev) => prev.filter((s) => s.id !== segId));
+      setNotice('Caption cue deleted.');
+    } catch (err) {
+      setError(err.message);
+    }
   };
 
   const handleSaveStyle = async (updatedStyle) => {
@@ -240,7 +391,11 @@ export default function App() {
 
   const handleFontUpload = async (e) => {
     e.preventDefault();
-    if (!fontFile) return;
+    if (!fontFile) {
+      setError('Choose a .ttf, .otf, or .woff2 font file first.');
+      return;
+    }
+    setError('');
     const formData = new FormData();
     formData.append('file', fontFile);
     if (fontName.trim()) formData.append('name', fontName.trim());
@@ -252,265 +407,156 @@ export default function App() {
     if (res.ok) {
       setFontFile(null);
       setFontName('');
+      setNotice('Custom font uploaded.');
       loadFonts();
     } else {
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setError(data.detail || 'Font upload failed');
     }
   };
 
-  const activeSegment = segments.find(
-    (s) => currentTime >= s.start_sec && currentTime <= s.end_sec
-  ) || segments[0];
-
-  const activeCaptionText = activeSegment
-    ? style.language_mode === 'urdu'
-      ? activeSegment.text_urdu
-      : activeSegment.text_roman
-    : '';
+  const handleExport = async (format) => {
+    if (!selectedVideo) return;
+    setError('');
+    try {
+      const mode = style.language_mode || 'roman';
+      const res = await fetch(
+        `/api/videos/${selectedVideo.id}/captions/export?format=${format}&mode=${mode}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || `Could not export .${format} captions`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `pakcut-video-${selectedVideo.id}.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`Exported ${format.toUpperCase()} subtitles.`);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
 
   return (
-    <div className="container">
-      <nav className="nav">
-        <div className="brand">PakCut — Desi AI Video Studio</div>
-        {user && (
-          <div>
-            <span>Salam, {user.display_name}</span>
-            <button className="secondary" onClick={logout}>Logout</button>
-          </div>
-        )}
-      </nav>
-
-      {error && <div className="error" role="alert">{error}</div>}
-
-      {!user ? (
-        <div className="card" style={{ maxWidth: '420px', margin: '2rem auto' }}>
-          <div className="tabs">
-            <button
-              type="button"
-              className={authMode === 'login' ? '' : 'secondary'}
-              onClick={() => { setAuthMode('login'); setError(''); }}
-            >
-              Login
-            </button>
-            <button
-              type="button"
-              className={authMode === 'register' ? '' : 'secondary'}
-              onClick={() => { setAuthMode('register'); setError(''); }}
-            >
-              Register
-            </button>
+    <div className="app-shell">
+      <header className="nav">
+        <div className="nav-inner">
+          <div className="brand-group">
+            <span className="brand-mark" aria-hidden="true">
+              PK
+            </span>
+            <div>
+              <div className="brand">
+                Pak<span>Cut</span> Studio
+              </div>
+              <div className="brand-sub">Desi AI Video &amp; Caption Studio</div>
+            </div>
           </div>
 
-          <form onSubmit={handleAuthSubmit}>
-            {authMode === 'register' && (
-              <input
-                type="text"
-                placeholder="Display Name"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-              />
-            )}
-            <input
-              type="email"
-              placeholder="Email address"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-            <input
-              type="password"
-              placeholder="Password (min 6 chars)"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-            <button type="submit" disabled={loading} style={{ width: '100%' }}>
-              {loading ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
-            </button>
-          </form>
-        </div>
-      ) : (
-        <>
-          {selectedVideo && (
-            <div className="card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.8rem' }}>
-                <h3 style={{ margin: 0 }}>{selectedVideo.title}</h3>
-                <button className="secondary" onClick={() => setSelectedVideo(null)}>Close Studio</button>
-              </div>
-
-              <div className="player-wrapper">
-                <video
-                  ref={videoRef}
-                  controls
-                  width="100%"
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  src={`/api/videos/${selectedVideo.id}/file?token=${token}`}
-                />
-                {activeCaptionText && (
-                  <div
-                    className={`caption-overlay ${style.position}`}
-                    dir={style.language_mode === 'urdu' ? 'rtl' : 'ltr'}
-                    style={{
-                      fontFamily: style.font_family,
-                      fontSize: `${style.font_size}px`,
-                      color: style.color,
-                    }}
-                  >
-                    {activeCaptionText}
-                  </div>
-                )}
-              </div>
-
-              <div style={{ marginTop: '1rem', display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                <button type="button" onClick={handleGenerateCaptions}>
-                  Generate Captions ({captionStatus})
-                </button>
-                <button
-                  type="button"
-                  className={style.language_mode === 'roman' ? '' : 'secondary'}
-                  onClick={() => handleSaveStyle({ ...style, language_mode: 'roman' })}
-                >
-                  Roman Urdu Mode
-                </button>
-                <button
-                  type="button"
-                  className={style.language_mode === 'urdu' ? '' : 'secondary'}
-                  onClick={() => handleSaveStyle({ ...style, language_mode: 'urdu' })}
-                >
-                  Urdu Mode (اردو)
-                </button>
-              </div>
-
-              <div className="grid-2" style={{ marginTop: '1.2rem' }}>
-                <div>
-                  <h4>Caption Style & Custom Fonts</h4>
-                  <label>Font Family</label>
-                  <select
-                    value={style.font_family}
-                    onChange={(e) => handleSaveStyle({ ...style, font_family: e.target.value })}
-                  >
-                    <option value="Noto Nastaliq Urdu, sans-serif">Noto Nastaliq Urdu</option>
-                    <option value="sans-serif">Clean Sans-Serif</option>
-                    <option value="serif">Classic Serif</option>
-                    {fonts.map((f) => (
-                      <option key={f.id} value={f.name}>{f.name} (Custom)</option>
-                    ))}
-                  </select>
-
-                  <label>Font Size ({style.font_size}px)</label>
-                  <input
-                    type="number"
-                    min="12"
-                    max="72"
-                    value={style.font_size}
-                    onChange={(e) => handleSaveStyle({ ...style, font_size: Number(e.target.value) })}
-                  />
-
-                  <label>Text Color</label>
-                  <input
-                    type="color"
-                    value={style.color}
-                    onChange={(e) => handleSaveStyle({ ...style, color: e.target.value })}
-                  />
-
-                  <label>Overlay Position</label>
-                  <select
-                    value={style.position}
-                    onChange={(e) => handleSaveStyle({ ...style, position: e.target.value })}
-                  >
-                    <option value="bottom">Bottom</option>
-                    <option value="center">Center</option>
-                    <option value="top">Top</option>
-                  </select>
-
-                  <form onSubmit={handleFontUpload} style={{ marginTop: '0.8rem' }}>
-                    <strong>Upload Custom Font (.ttf, .otf, .woff2)</strong>
-                    <input
-                      type="text"
-                      placeholder="Font display name"
-                      value={fontName}
-                      onChange={(e) => setFontName(e.target.value)}
-                    />
-                    <input
-                      type="file"
-                      accept=".ttf,.otf,.woff2"
-                      onChange={(e) => setFontFile(e.target.files?.[0] || null)}
-                    />
-                    <button type="submit">Upload Font</button>
-                  </form>
-                </div>
-
-                <div>
-                  <h4>Caption Segments ({segments.length})</h4>
-                  {segments.length === 0 ? (
-                    <p style={{ color: '#94a3b8' }}>Click "Generate Captions" to transcribe Urdu & Roman Urdu.</p>
-                  ) : (
-                    segments.map((seg) => (
-                      <div className="segment-row" key={seg.id}>
-                        <div style={{ fontSize: '0.8rem', color: '#38bdf8', marginBottom: '0.4rem' }}>
-                          {seg.start_sec}s — {seg.end_sec}s
-                        </div>
-                        <input
-                          dir="rtl"
-                          value={seg.text_urdu}
-                          onChange={(e) => handleSegmentChange(seg.id, 'text_urdu', e.target.value)}
-                          placeholder="Urdu text"
-                        />
-                        <input
-                          value={seg.text_roman}
-                          onChange={(e) => handleSegmentChange(seg.id, 'text_roman', e.target.value)}
-                          placeholder="Roman Urdu text"
-                        />
-                        <button type="button" onClick={() => handleSaveSegment(seg)}>
-                          Save Edit
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
+          {user && (
+            <div className="nav-user">
+              <span className="user-pill">Salam, {user.display_name}</span>
+              <button type="button" className="btn-secondary" onClick={logout}>
+                Logout
+              </button>
             </div>
           )}
+        </div>
+      </header>
 
-          <div className="card">
-            <h3>Upload Raw Footage</h3>
-            <form onSubmit={handleUpload}>
-              <input
-                type="text"
-                placeholder="Video Title (optional)"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-              <input
-                type="file"
-                accept="video/mp4,video/quicktime,video/webm"
-                onChange={(e) => setFile(e.target.files?.[0] || null)}
-              />
-              <button type="submit" disabled={uploading}>
-                {uploading ? 'Uploading...' : 'Upload Video'}
-              </button>
-            </form>
+      <main className="main-content">
+        {error && (
+          <div className="banner-error" role="alert">
+            <span>{error}</span>
+            <button
+              type="button"
+              className="ghost-inline-btn"
+              onClick={() => setError('')}
+              aria-label="Dismiss error"
+            >
+              ✕
+            </button>
           </div>
+        )}
 
-          <div className="card">
-            <h3>Your Videos ({videos.length})</h3>
-            {videos.length === 0 ? (
-              <p style={{ color: '#94a3b8' }}>No videos uploaded yet.</p>
-            ) : (
-              videos.map((v) => (
-                <div className="video-item" key={v.id}>
-                  <div>
-                    <strong>{v.title}</strong>
-                    <div style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
-                      {v.original_filename} • {(v.size_bytes / (1024 * 1024)).toFixed(2)} MB
-                    </div>
-                  </div>
-                  <button onClick={() => setSelectedVideo(v)}>Open Caption Studio</button>
-                </div>
-              ))
+        {notice && (
+          <div className="banner-success" role="status">
+            <span>{notice}</span>
+          </div>
+        )}
+
+        {!user ? (
+          <AuthScreen
+            authMode={authMode}
+            setAuthMode={setAuthMode}
+            email={email}
+            setEmail={setEmail}
+            displayName={displayName}
+            setDisplayName={setDisplayName}
+            password={password}
+            setPassword={setPassword}
+            loading={loading}
+            onSubmit={handleAuthSubmit}
+            onClearError={() => setError('')}
+          />
+        ) : (
+          <div className="workspace-stack">
+            {selectedVideo && (
+              <CaptionStudio
+                video={selectedVideo}
+                token={token}
+                videoRef={videoRef}
+                currentTime={currentTime}
+                setCurrentTime={setCurrentTime}
+                captionStatus={captionStatus}
+                captionProgress={captionProgress}
+                captionError={captionError}
+                captionModel={captionModel}
+                speakingLanguage={speakingLanguage}
+                setSpeakingLanguage={setSpeakingLanguage}
+                segments={segments}
+                style={style}
+                fonts={fonts}
+                fontFile={fontFile}
+                setFontFile={setFontFile}
+                fontName={fontName}
+                setFontName={setFontName}
+                savingSegmentId={savingSegmentId}
+                savedSegmentId={savedSegmentId}
+                onClose={() => setSelectedVideo(null)}
+                onGenerate={handleGenerateCaptions}
+                onSegmentChange={handleSegmentChange}
+                onSaveSegment={handleSaveSegment}
+                onAddSegment={handleAddSegment}
+                onDeleteSegment={handleDeleteSegment}
+                onSaveStyle={handleSaveStyle}
+                onFontUpload={handleFontUpload}
+                onExport={handleExport}
+              />
             )}
+
+            <Dashboard
+              videos={videos}
+              title={title}
+              setTitle={setTitle}
+              file={file}
+              setFile={setFile}
+              uploading={uploading}
+              onUpload={handleUpload}
+              onSelectVideo={handleSelectVideo}
+              onDeleteVideo={handleDeleteVideo}
+              selectedVideoId={selectedVideo?.id || null}
+              videosLoading={false}
+            />
           </div>
-        </>
-      )}
+        )}
+      </main>
 
       <Footer />
     </div>

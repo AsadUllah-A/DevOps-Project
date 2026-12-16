@@ -3,18 +3,25 @@ import uuid
 from pathlib import Path
 
 import jwt
-from auth import ALGORITHM, get_current_user, get_jwt_secret
-from database import get_db
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
-from models import User, Video
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from auth import ALGORITHM, get_current_user, get_jwt_secret
+from database import get_db
+from models import CaptionSegment, CaptionStyle, User, Video
+
 router = APIRouter(prefix="/api/videos", tags=["videos"])
 
-ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm"}
-ALLOWED_MIME_TYPES = {"video/mp4", "video/quicktime", "video/webm"}
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv"}
+ALLOWED_MIME_TYPES = {
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/x-matroska",
+    "video/matroska",
+}
 
 
 def get_upload_dir() -> Path:
@@ -33,6 +40,7 @@ class VideoResponse(BaseModel):
     title: str
     original_filename: str
     size_bytes: int
+    caption_status: str = "idle"
     created_at: str
 
 
@@ -42,6 +50,7 @@ def to_video_response(v: Video) -> VideoResponse:
         title=v.title,
         original_filename=v.original_filename,
         size_bytes=v.size_bytes,
+        caption_status=v.caption_status or "idle",
         created_at=v.created_at.isoformat(),
     )
 
@@ -58,7 +67,7 @@ async def upload_video(
     if ext not in ALLOWED_EXTENSIONS or (file.content_type and file.content_type not in ALLOWED_MIME_TYPES):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Unsupported file type. Allowed: mp4, mov, webm",
+            detail="Unsupported file type. Allowed: mp4, mov, webm, mkv",
         )
 
     max_bytes = get_max_upload_bytes()
@@ -81,6 +90,13 @@ async def upload_video(
                 out.write(chunk)
     finally:
         await file.close()
+
+    if total_bytes == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded video file is empty.",
+        )
 
     video = Video(
         owner_id=current_user.id,
@@ -120,6 +136,24 @@ def get_video(
     if not video:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     return to_video_response(video)
+
+
+@router.delete("/{video_id}", status_code=status.HTTP_200_OK)
+def delete_video(
+    video_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    video = db.query(Video).filter(Video.id == video_id, Video.owner_id == current_user.id).first()
+    if not video:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    file_path = get_upload_dir() / video.stored_filename
+    file_path.unlink(missing_ok=True)
+    db.query(CaptionSegment).filter(CaptionSegment.video_id == video_id).delete()
+    db.query(CaptionStyle).filter(CaptionStyle.video_id == video_id).delete()
+    db.delete(video)
+    db.commit()
+    return {"deleted": True, "video_id": video_id}
 
 
 @router.get("/{video_id}/file")

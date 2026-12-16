@@ -5,7 +5,7 @@ export default function Footer() {
 
   useEffect(() => {
     fetch('/api/health')
-      .then((res) => res.json())
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.version) setVersion(data.version);
       })
@@ -13,8 +13,11 @@ export default function Footer() {
   }, []);
 
   return (
-    <footer style={{ marginTop: '2rem', padding: '1rem', borderTop: '1px solid #333', textAlign: 'center' }}>
-      <strong>App Version: {version}</strong>
+    <footer className="app-footer">
+      <div className="footer-inner">
+        <span>PakCut Studio &bull; Powered by OpenAI Whisper Small</span>
+        <strong className="version-pill">App Version: {version}</strong>
+      </div>
     </footer>
   );
 }

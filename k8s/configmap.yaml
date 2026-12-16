@@ -8,3 +8,6 @@ data:
   DB_HOST: postgres
   DB_PORT: "5432"
   DB_NAME: pakcut
+  WHISPER_MODEL: openai/whisper-small
+  WHISPER_DEVICE: cpu
+  WHISPER_COMPUTE_TYPE: int8

@@ -23,7 +23,7 @@ services:
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       UPLOAD_DIR: /data/uploads
-      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-150}
       WHISPER_MODEL: ${WHISPER_MODEL:-openai/whisper-small}
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}

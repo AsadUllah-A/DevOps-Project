@@ -5,9 +5,16 @@ metadata:
   namespace: pakcut
 data:
   APP_ENV: production
+  LOG_LEVEL: INFO
+  UPLOAD_DIR: /data/uploads
+  MAX_UPLOAD_MB: "50"
+  WHISPER_MODEL: tiny
+  ENABLE_FAULT_ENDPOINT: "false"
+  JWT_EXPIRE_MINUTES: "60"
   DB_HOST: postgres
   DB_PORT: "5432"
   DB_NAME: pakcut
   WHISPER_MODEL: openai/whisper-small
   WHISPER_DEVICE: cpu
   WHISPER_COMPUTE_TYPE: int8
+  DB_USER: pakcut

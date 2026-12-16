@@ -307,3 +307,20 @@ def test_build_ass_subtitles_and_video_export_endpoint(tmp_path, monkeypatch):
     assert exp.status_code == 200
     assert exp.headers["content-type"].startswith("video/mp4")
     assert exp.content == b"ftypmp4-rendered"
+
+
+def test_split_audio_chunks_covers_long_multi_minute_waveforms():
+    import numpy as np
+
+    sr = 16000
+    # 75s simulated waveform (1.25 min) with a natural quiet pause around 24s and 50s
+    wave = np.full((75 * sr,), 0.05, dtype=np.float32)
+    wave[24 * sr : 25 * sr] = 0.0
+    wave[49 * sr : 50 * sr] = 0.0
+
+    chunks = captions._split_audio_chunks(wave)
+    assert len(chunks) == 3
+    assert chunks[0][0] == 0.0
+    assert 23.0 <= chunks[1][0] <= 26.0
+    assert 48.0 <= chunks[2][0] <= 51.0
+    assert sum(len(c[1]) for c in chunks) == len(wave)

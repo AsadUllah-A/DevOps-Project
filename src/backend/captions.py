@@ -928,13 +928,55 @@ def _load_wav_float32(wav_path: Path) -> Any:
     return np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+_AUDIO_SAMPLE_RATE = 16000
+
+
+def _split_audio_chunks(
+    audio_array: Any,
+    *,
+    target_sec: float = 25.0,
+    max_sec: float = 29.0,
+) -> list[tuple[float, Any]]:
+    """Split long audio into <=29s pause-aligned windows so long videos transcribe end-to-end."""
+    total = int(len(audio_array))
+    if total == 0:
+        return []
+
+    target_n = int(target_sec * _AUDIO_SAMPLE_RATE)
+    max_n = int(max_sec * _AUDIO_SAMPLE_RATE)
+    min_scan_n = int(18.0 * _AUDIO_SAMPLE_RATE)
+    win = int(0.4 * _AUDIO_SAMPLE_RATE)
+    step = int(0.2 * _AUDIO_SAMPLE_RATE)
+
+    chunks: list[tuple[float, Any]] = []
+    pos = 0
+    while pos < total:
+        if total - pos <= max_n:
+            chunks.append((pos / _AUDIO_SAMPLE_RATE, audio_array[pos:]))
+            break
+        search_end = min(total, pos + max_n)
+        scan_from = min(search_end - win, pos + min_scan_n)
+        best_idx = min(total, pos + target_n)
+        best_energy = float("inf")
+        for idx in range(max(pos + int(12.0 * _AUDIO_SAMPLE_RATE), scan_from), max(pos + 1, search_end - win), step):
+            rms = float(np.mean(audio_array[idx : idx + win] ** 2))
+            if rms < best_energy:
+                best_energy = rms
+                best_idx = idx + win // 2
+        if best_idx <= pos:
+            best_idx = min(total, pos + target_n)
+        chunks.append((pos / _AUDIO_SAMPLE_RATE, audio_array[pos:best_idx]))
+        pos = best_idx
+    return chunks
+
+
 def transcribe_video_file(
     video_path: Path,
     *,
     speaking_language: str = "urdu_english_mix",
     on_progress: Callable[[int], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract 16 kHz mono audio and transcribe with OpenAI Whisper Small."""
+    """Extract 16 kHz mono audio and transcribe full duration with OpenAI Whisper Small."""
     if not video_path.is_file() or video_path.stat().st_size == 0:
         raise CaptionProcessingError("Video file is missing or empty")
 
@@ -957,64 +999,78 @@ def transcribe_video_file(
         model, canonical_id = _get_whisper_small_model()
         if on_progress:
             on_progress(35)
-        effective_language = speaking_language
-        if speaking_language == "urdu_english_mix" and hasattr(model, "detect_language"):
-            try:
-                det_lang, det_prob, _ = model.detect_language(audio_array)
-                logger.info("Auto-detected primary speech language=%s prob=%.3f", det_lang, det_prob)
-                if det_lang == "en" and float(det_prob) >= 0.70:
-                    effective_language = "english"
-            except Exception as exc:
-                logger.warning("Language detection fallback to Urdu-English mix (%s)", exc)
 
-        whisper_lang, initial_prompt = _whisper_prompt_for_language(effective_language)
+        chunks = _split_audio_chunks(audio_array)
+        logger.info(
+            "Whisper Small transcription started model=%s speaking_language=%s duration=%.2fs chunks=%d",
+            canonical_id,
+            speaking_language,
+            duration,
+            len(chunks),
+        )
         if on_progress:
             on_progress(40)
-        logger.info(
-            "Whisper Small transcription started model=%s language=%s speaking_language=%s duration=%.2fs",
-            canonical_id,
-            whisper_lang or "auto",
-            effective_language,
-            duration,
-        )
-
-        segments_iter, _info = model.transcribe(
-            audio_array,
-            language=whisper_lang,
-            task="transcribe",
-            initial_prompt=initial_prompt,
-            beam_size=1,
-            best_of=1,
-            temperature=0.0,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
-            word_timestamps=True,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
-            compression_ratio_threshold=2.4,
-        )
 
         collected: list[RawSegment] = []
-        for seg in segments_iter:
-            txt = " ".join(str(getattr(seg, "text", "")).split())
-            if not txt:
+        total_chunks = max(1, len(chunks))
+        for chunk_idx, (offset_sec, chunk_arr) in enumerate(chunks):
+            if chunk_arr.size == 0:
                 continue
-            words: list[CaptionWord] = []
-            for w in getattr(seg, "words", None) or ():
-                w_txt = " ".join(str(getattr(w, "word", "")).split())
-                if not w_txt:
+            peak = float(np.max(np.abs(chunk_arr)))
+            rms = float(np.sqrt(np.mean(chunk_arr**2)))
+            if peak < 0.008 and rms < 0.002:
+                if on_progress:
+                    on_progress(40 + int(((chunk_idx + 1) / total_chunks) * 50))
+                continue
+
+            chunk_effective_lang = speaking_language
+            if speaking_language == "urdu_english_mix" and hasattr(model, "detect_language"):
+                try:
+                    det_lang, det_prob, _ = model.detect_language(chunk_arr)
+                    if det_lang == "en" and float(det_prob) >= 0.70:
+                        chunk_effective_lang = "english"
+                except Exception as exc:
+                    logger.warning("Chunk language detection fallback (%s)", exc)
+
+            whisper_lang, initial_prompt = _whisper_prompt_for_language(chunk_effective_lang)
+            segments_iter, _info = model.transcribe(
+                chunk_arr,
+                language=whisper_lang,
+                task="transcribe",
+                initial_prompt=initial_prompt,
+                beam_size=1,
+                best_of=1,
+                temperature=0.0,
+                vad_filter=False,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.85,
+                log_prob_threshold=-1.5,
+                compression_ratio_threshold=2.2,
+                repetition_penalty=1.15,
+                no_repeat_ngram_size=3,
+            )
+
+            for seg in segments_iter:
+                txt = " ".join(str(getattr(seg, "text", "")).split())
+                if not txt:
                     continue
-                w_start = max(0.0, float(getattr(w, "start", seg.start)))
-                w_end = max(w_start + 0.02, float(getattr(w, "end", seg.end)))
-                words.append(CaptionWord(word=w_txt, start=w_start, end=w_end))
-            s_start = max(0.0, float(seg.start))
-            s_end = min(duration, max(s_start + 0.04, float(seg.end)))
-            if s_end > s_start:
-                collected.append(RawSegment(start=round(s_start, 3), end=round(s_end, 3), text=txt, words=tuple(words)))
-                if on_progress and duration > 0:
-                    pct = 40 + int(min(1.0, s_end / duration) * 50)
-                    on_progress(pct)
+                words: list[CaptionWord] = []
+                for w in getattr(seg, "words", None) or ():
+                    w_txt = " ".join(str(getattr(w, "word", "")).split())
+                    if not w_txt:
+                        continue
+                    w_start = max(0.0, offset_sec + float(getattr(w, "start", seg.start)))
+                    w_end = max(w_start + 0.02, offset_sec + float(getattr(w, "end", seg.end)))
+                    words.append(CaptionWord(word=w_txt, start=w_start, end=w_end))
+                s_start = max(0.0, offset_sec + float(seg.start))
+                s_end = min(duration, max(s_start + 0.04, offset_sec + float(seg.end)))
+                if s_end > s_start:
+                    collected.append(
+                        RawSegment(start=round(s_start, 3), end=round(s_end, 3), text=txt, words=tuple(words))
+                    )
+            if on_progress:
+                on_progress(40 + int(((chunk_idx + 1) / total_chunks) * 50))
 
     if not collected:
         if on_progress:
@@ -1022,7 +1078,7 @@ def transcribe_video_file(
         return []
 
     refined = refine_caption_segments(collected)
-    if effective_language == "english":
+    if not any(_contains_non_latin_letters(seg.text) for seg in refined):
         roman_list = [seg.text for seg in refined]
     else:
         roman_list = _transliterate_refined_segments_with_groq(refined)

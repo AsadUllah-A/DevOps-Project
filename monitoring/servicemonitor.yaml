@@ -1,0 +1,18 @@
+﻿apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: pakcut-backend
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - pakcut
+  selector:
+    matchLabels:
+      app: backend
+  endpoints:
+    - path: /metrics
+      port: http
+      interval: 15s

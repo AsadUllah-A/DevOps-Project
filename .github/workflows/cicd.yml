@@ -58,6 +58,8 @@ jobs:
 
       - name: Run pytest
         working-directory: src/backend
+        env:
+          PYTHONPATH: .
         run: |
           pip install -r requirements.txt pytest pytest-cov
           pytest --maxfail=1 --disable-warnings -q
@@ -71,7 +73,7 @@ jobs:
         working-directory: src/frontend
         run: |
           if [ -f package-lock.json ]; then npm ci; else npm install; fi
-          npm test -- --run --if-present
+          npm test
 
   build-scan-push:
     name: Build, Trivy Scan & Push to GHCR
@@ -206,4 +208,5 @@ jobs:
             exit 1
           }
           kubectl get pods -n pakcut
+
 

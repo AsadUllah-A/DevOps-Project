@@ -9,6 +9,7 @@ from fastapi import Request
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
+
 from version import APP_VERSION
 
 HTTP_REQUESTS_TOTAL = Counter(

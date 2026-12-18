@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 const CURRENT_YEAR = new Date().getFullYear();
 
 export default function Footer() {
-  const [version, setVersion] = useState('v1.0.2');
+  const [version, setVersion] = useState('v1.0.3 - Live Change Version');
 
   useEffect(() => {
     fetch('/api/health')

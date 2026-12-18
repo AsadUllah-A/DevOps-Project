@@ -1,4 +1,4 @@
-﻿name: PakCut CI/CD Pipeline
+name: PakCut CI/CD Pipeline
 
 on:
   push:
@@ -198,7 +198,7 @@ jobs:
           kubectl set image deployment/backend backend="ghcr.io/$owner/pakcut-backend:$sha" -n pakcut
           kubectl set image deployment/frontend frontend="ghcr.io/$owner/pakcut-frontend:$sha" -n pakcut
 
-          kubectl rollout status deployment/backend -n pakcut --timeout=180s
+          kubectl rollout status deployment/backend -n pakcut --timeout=600s
           if ($LASTEXITCODE -ne 0) {
             kubectl rollout undo deployment/backend -n pakcut
             exit 1

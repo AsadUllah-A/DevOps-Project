@@ -1,0 +1,103 @@
+﻿{
+  "title": "PakCut Observability Dashboard",
+  "tags": ["pakcut", "devops"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Request Rate & P95/P99 Latency",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_requests_total{namespace=\"pakcut\"}[2m]))",
+          "legendFormat": "Req/s"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{namespace=\"pakcut\"}[2m])) by (le))",
+          "legendFormat": "P95 Latency (s)"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{namespace=\"pakcut\"}[2m])) by (le))",
+          "legendFormat": "P99 Latency (s)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "5xx Error Rate (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(http_requests_total{namespace=\"pakcut\",status_code=~\"5..\"}[2m])) / sum(rate(http_requests_total{namespace=\"pakcut\"}[2m]))) * 100",
+          "legendFormat": "5xx Error %"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "CPU & Memory Usage (pakcut)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"pakcut\",container!=\"\"}[2m])) by (pod)",
+          "legendFormat": "CPU {{pod}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(container_memory_working_set_bytes{namespace=\"pakcut\",container!=\"\"}) by (pod) / 1024 / 1024",
+          "legendFormat": "Mem MB {{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "App Version (Build Info)",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pakcut_build_info",
+          "legendFormat": "{{version}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Loki Application Logs (pakcut)",
+      "type": "logs",
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 16 },
+      "datasource": { "type": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{namespace=\"pakcut\"}"
+        }
+      ]
+    }
+  ]
+}

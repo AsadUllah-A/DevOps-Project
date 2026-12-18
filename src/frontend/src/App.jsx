@@ -16,6 +16,22 @@ const DEFAULT_STYLE = {
   position: 'bottom',
 };
 
+const MAX_UPLOAD_MB = 150;
+
+async function parseApiError(res, fallback) {
+  if (res.status === 413) {
+    return `Video file is too large. Maximum allowed size is ${MAX_UPLOAD_MB} MB.`;
+  }
+  const text = await res.text().catch(() => '');
+  if (!text) return fallback;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed?.detail || fallback;
+  } catch {
+    return res.status >= 500 ? `${fallback} (Server error ${res.status})` : fallback;
+  }
+}
+
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('pakcut_token') || '');
   const [user, setUser] = useState(null);
@@ -211,8 +227,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, display_name: displayName, password }),
         });
-        const regData = await regRes.json();
-        if (!regRes.ok) throw new Error(regData.detail || 'Registration failed');
+        if (!regRes.ok) throw new Error(await parseApiError(regRes, 'Registration failed'));
       }
 
       const loginRes = await fetch('/api/auth/login', {
@@ -220,8 +235,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
+      if (!loginRes.ok) throw new Error(await parseApiError(loginRes, 'Login failed'));
       const loginData = await loginRes.json();
-      if (!loginRes.ok) throw new Error(loginData.detail || 'Login failed');
 
       localStorage.setItem('pakcut_token', loginData.access_token);
       setToken(loginData.access_token);
@@ -237,7 +252,15 @@ export default function App() {
   const handleUpload = async (e) => {
     e.preventDefault();
     if (!file) {
-      setError('Please choose an mp4, mov, webm, or mkv file.');
+      setError('Please choose an mp4, mov, webm, mkv, or m4v file.');
+      return;
+    }
+    if (file.size === 0) {
+      setError('Selected video file is empty.');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+      setError(`Video file exceeds the ${MAX_UPLOAD_MB} MB upload limit.`);
       return;
     }
     setError('');
@@ -253,8 +276,8 @@ export default function App() {
         headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
+      if (!res.ok) throw new Error(await parseApiError(res, 'Upload failed'));
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload failed');
 
       setTitle('');
       setFile(null);
@@ -503,8 +526,7 @@ export default function App() {
         }),
       });
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || 'Could not export captioned video');
+        throw new Error(await parseApiError(res, 'Could not export captioned video'));
       }
       const blob = await res.blob();
       triggerDownload(blob, `pakcut-captioned-${selectedVideo.id}.mp4`);

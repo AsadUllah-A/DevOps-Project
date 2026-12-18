@@ -28,6 +28,7 @@ services:
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
       HF_HOME: /home/pakcut/.cache/huggingface
+      HF_HUB_DISABLE_XET: "1"
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       ENABLE_FAULT_ENDPOINT: ${ENABLE_FAULT_ENDPOINT:-false}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
@@ -53,7 +54,8 @@ services:
       dockerfile: docker/frontend.Dockerfile
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
       - "8081:8080"
 

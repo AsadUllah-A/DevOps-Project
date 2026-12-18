@@ -4,8 +4,9 @@ metadata:
   name: pakcut
   namespace: pakcut
   annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "60m"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-body-size: "160m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
 spec:
   ingressClassName: nginx
   rules:
@@ -16,9 +17,9 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: frontend
+                name: backend
                 port:
-                  number: 8080
+                  number: 8000
           - path: /
             pathType: Prefix
             backend:

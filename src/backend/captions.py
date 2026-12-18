@@ -1,4 +1,5 @@
 import importlib
+import inspect
 import json
 import logging
 import math
@@ -291,6 +292,10 @@ _job_state_lock = threading.Lock()
 _job_state: dict[int, dict[str, Any]] = {}
 
 
+def _job_state_file(video_id: int) -> Path:
+    return get_upload_dir() / f".caption_job_{video_id}.json"
+
+
 def _set_job_state(
     video_id: int,
     *,
@@ -316,21 +321,30 @@ def _set_job_state(
             entry["speaking_language"] = speaking_language
         if model is not None:
             entry["model"] = model
+        snapshot = dict(entry)
+    try:
+        _job_state_file(video_id).write_text(json.dumps(snapshot), encoding="utf-8")
+    except OSError:
+        logger.debug("Could not persist job state file for video_id=%s", video_id, exc_info=True)
 
 
 def _get_job_state(video_id: int) -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "progress": 0,
+        "error": None,
+        "speaking_language": "urdu_english_mix",
+        "model": WHISPER_SMALL_MODEL_ID,
+    }
+    try:
+        state_path = _job_state_file(video_id)
+        if state_path.is_file():
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return {**default_state, **loaded}
+    except Exception:
+        pass
     with _job_state_lock:
-        return dict(
-            _job_state.get(
-                video_id,
-                {
-                    "progress": 0,
-                    "error": None,
-                    "speaking_language": "urdu_english_mix",
-                    "model": WHISPER_SMALL_MODEL_ID,
-                },
-            )
-        )
+        return dict(_job_state.get(video_id, default_state))
 
 
 def resolve_whisper_small_model(configured_model: str | None = None) -> tuple[str, str]:
@@ -356,7 +370,46 @@ def resolve_whisper_small_model(configured_model: str | None = None) -> tuple[st
     return ("small", WHISPER_SMALL_MODEL_ID)
 
 
+def _find_cached_whisper_small_dir() -> Path | None:
+    """Locate a verified (>1 MB model.bin) Whisper Small snapshot in any standard cache dir."""
+    candidate_roots: list[Path] = []
+    for env_key in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        raw = os.getenv(env_key, "").strip()
+        if raw:
+            p = Path(raw)
+            candidate_roots.append(p / "hub" if (p / "hub").is_dir() else p)
+    for static_root in (
+        Path("/home/pakcut/.cache/huggingface/hub"),
+        Path("/opt/hf_cache/hub"),
+        Path.home() / ".cache" / "huggingface" / "hub",
+    ):
+        candidate_roots.append(static_root)
+
+    seen: set[Path] = set()
+    for hub_dir in candidate_roots:
+        if hub_dir in seen:
+            continue
+        seen.add(hub_dir)
+        snaps_dir = hub_dir / "models--Systran--faster-whisper-small" / "snapshots"
+        if not snaps_dir.is_dir():
+            continue
+        try:
+            for snap in snaps_dir.iterdir():
+                model_bin = snap / "model.bin"
+                if model_bin.is_file() and model_bin.stat().st_size > 1_000_000:
+                    return snap
+        except OSError:
+            continue
+    return None
+
+
 def _get_whisper_small_model() -> tuple[Any, str]:
+    # Avoid HuggingFace Xet CAS token SSL failures and hung downloads in container/proxy environments.
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+
     model_arg, canonical_id = resolve_whisper_small_model()
     device = os.getenv("WHISPER_DEVICE", "cpu").strip().lower() or "cpu"
     if device not in {"cpu", "cuda", "auto"}:
@@ -373,30 +426,81 @@ def _get_whisper_small_model() -> tuple[Any, str]:
             except ImportError as exc:
                 raise CaptionProcessingError("faster-whisper is not installed in the backend environment.") from exc
             try:
-                logger.info(
-                    "Loading Whisper Small model canonical=%s arg=%s device=%s compute_type=%s cpu_threads=%d",
-                    canonical_id,
-                    model_arg,
-                    device,
-                    compute_type,
-                    cpu_threads,
-                )
-                _cached_model = WhisperModel(
-                    model_arg,
-                    device=device,
-                    compute_type=compute_type,
-                    cpu_threads=cpu_threads,
-                    num_workers=1,
-                )
-                _cached_model_key = key
-            except Exception as exc:
-                logger.exception("Failed to load Whisper Small")
-                raise CaptionProcessingError("Unable to load OpenAI Whisper Small model.") from exc
+                from faster_whisper.utils import download_model as _hf_download_model
+            except ImportError:
+                _hf_download_model = None
+
+            resolved_arg = model_arg
+            if model_arg == "small":
+                local_snap = _find_cached_whisper_small_dir()
+                if local_snap is not None:
+                    resolved_arg = str(local_snap)
+                elif _hf_download_model is not None:
+                    try:
+                        cached_dir = Path(_hf_download_model("small", local_files_only=True))
+                        model_bin = cached_dir / "model.bin"
+                        if model_bin.is_file() and model_bin.stat().st_size > 1_000_000:
+                            resolved_arg = str(cached_dir)
+                        else:
+                            logger.warning(
+                                "Cached Whisper Small model.bin missing or incomplete (%s); re-downloading.",
+                                model_bin,
+                            )
+                            repaired = Path(_hf_download_model("small", force_download=True))
+                            repaired_bin = repaired / "model.bin"
+                            if not repaired_bin.is_file() or repaired_bin.stat().st_size <= 1_000_000:
+                                raise CaptionProcessingError(
+                                    "Cached Whisper Small weights are incomplete (model.bin missing or 0 bytes)."
+                                )
+                            resolved_arg = str(repaired)
+                    except CaptionProcessingError:
+                        raise
+                    except Exception:
+                        # Not in local cache yet; let WhisperModel attempt standard download below.
+                        resolved_arg = model_arg
+
+            last_exc: Exception | None = None
+            for attempt in range(1, 3):
+                try:
+                    logger.info(
+                        "Loading Whisper Small canonical=%s arg=%s device=%s compute=%s threads=%d attempt=%d",
+                        canonical_id,
+                        resolved_arg,
+                        device,
+                        compute_type,
+                        cpu_threads,
+                        attempt,
+                    )
+                    _cached_model = WhisperModel(
+                        resolved_arg,
+                        device=device,
+                        compute_type=compute_type,
+                        cpu_threads=cpu_threads,
+                        num_workers=1,
+                    )
+                    _cached_model_key = key
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("Whisper Small load attempt %d failed: %s", attempt, exc)
+                    time.sleep(1.5)
+            if last_exc is not None:
+                logger.exception("Failed to load Whisper Small", exc_info=last_exc)
+                raise CaptionProcessingError(
+                    "Unable to load OpenAI Whisper Small speech model. Please verify container model cache or network."
+                ) from last_exc
         return _cached_model, canonical_id
 
 
 def warmup_whisper_small_async() -> None:
-    """Pre-load Whisper Small in a background daemon thread so first caption job is fast."""
+    """Pre-load Whisper Small in background only when weights are already cached on disk."""
+    if os.getenv("SKIP_WHISPER_WARMUP", "false").lower() == "true":
+        return
+    if _find_cached_whisper_small_dir() is None:
+        logger.info("Whisper Small weights not in local cache yet; skipping startup warmup.")
+        return
+
     def _runner() -> None:
         try:
             _get_whisper_small_model()
@@ -715,16 +819,16 @@ def _whisper_prompt_for_language(speaking_language: str) -> tuple[str | None, st
     if speaking_language == "english":
         return (
             "en",
-            "Clear English speech with proper punctuation, capitalization, and natural sentences.",
+            "Clear English speech with proper punctuation.",
         )
     if speaking_language == "urdu_english_mix":
         return (
             "ur",
-            "یہ اردو اور English mixed گفتگو ہے۔ Today we are discussing AI, software, project اور content creation.",
+            "یہ اردو اور English گفتگو ہے۔",
         )
     return (
         "ur",
-        "یہ ایک صاف اردو آڈیو ہے جس میں مناسب رموزِ اوقاف شامل ہیں۔",
+        "یہ صاف اردو گفتگو ہے۔",
     )
 
 
@@ -974,6 +1078,7 @@ def transcribe_video_file(
     video_path: Path,
     *,
     speaking_language: str = "urdu_english_mix",
+    caption_language: str = "roman",
     on_progress: Callable[[int], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract 16 kHz mono audio and transcribe full duration with OpenAI Whisper Small."""
@@ -996,15 +1101,18 @@ def transcribe_video_file(
                 on_progress(100)
             return []
 
+        if on_progress:
+            on_progress(25)
         model, canonical_id = _get_whisper_small_model()
         if on_progress:
             on_progress(35)
 
         chunks = _split_audio_chunks(audio_array)
         logger.info(
-            "Whisper Small transcription started model=%s speaking_language=%s duration=%.2fs chunks=%d",
+            "Whisper Small transcription started model=%s speaking=%s mode=%s duration=%.2fs chunks=%d",
             canonical_id,
             speaking_language,
+            caption_language,
             duration,
             len(chunks),
         )
@@ -1013,64 +1121,108 @@ def transcribe_video_file(
 
         collected: list[RawSegment] = []
         total_chunks = max(1, len(chunks))
+        safe_duration = max(float(duration or 0.0), 0.1)
+        detected_mix_language: str | None = None
+        last_pct = 40
         for chunk_idx, (offset_sec, chunk_arr) in enumerate(chunks):
             if chunk_arr.size == 0:
                 continue
             peak = float(np.max(np.abs(chunk_arr)))
             rms = float(np.sqrt(np.mean(chunk_arr**2)))
             if peak < 0.008 and rms < 0.002:
-                if on_progress:
-                    on_progress(40 + int(((chunk_idx + 1) / total_chunks) * 50))
+                pct = 40 + int(((chunk_idx + 1) / total_chunks) * 50)
+                if on_progress and pct > last_pct:
+                    last_pct = pct
+                    on_progress(pct)
                 continue
 
-            chunk_effective_lang = speaking_language
-            if speaking_language == "urdu_english_mix" and hasattr(model, "detect_language"):
-                try:
-                    det_lang, det_prob, _ = model.detect_language(chunk_arr)
-                    if det_lang == "en" and float(det_prob) >= 0.70:
-                        chunk_effective_lang = "english"
-                except Exception as exc:
-                    logger.warning("Chunk language detection fallback (%s)", exc)
+            # Trim pure leading/trailing dead silence inside the chunk for faster CPU decoding
+            frame_win = int(0.2 * _AUDIO_SAMPLE_RATE)
+            active_indices = np.where(np.abs(chunk_arr) >= 0.008)[0]
+            if active_indices.size == 0:
+                pct = 40 + int(((chunk_idx + 1) / total_chunks) * 50)
+                if on_progress and pct > last_pct:
+                    last_pct = pct
+                    on_progress(pct)
+                continue
+            lead_idx = max(0, int(active_indices[0]) - frame_win)
+            tail_idx = min(int(chunk_arr.size), int(active_indices[-1]) + frame_win)
+            active_arr = chunk_arr[lead_idx:tail_idx]
+            active_peak = float(np.max(np.abs(active_arr)))
+            active_rms = float(np.sqrt(np.mean(active_arr**2)))
+            if 0.01 < active_peak < 0.15 and active_rms > 0.004:
+                active_arr = np.clip(active_arr * min(2.2, 0.30 / active_peak), -1.0, 1.0)
+            effective_offset = offset_sec + (lead_idx / _AUDIO_SAMPLE_RATE)
+
+            # Never pass language=None to model.transcribe for Urdu/Mix: Whisper defaults to Hindi Devanagari ("hi").
+            if speaking_language == "urdu_english_mix":
+                if detected_mix_language is None:
+                    if hasattr(model, "detect_language"):
+                        try:
+                            det_lang, det_prob, _ = model.detect_language(active_arr)
+                            detected_mix_language = (
+                                "english" if (det_lang == "en" and float(det_prob or 0.0) >= 0.72) else "urdu"
+                            )
+                        except Exception as exc:
+                            logger.warning("Language detection fallback to Urdu (%s)", exc)
+                            detected_mix_language = "urdu"
+                    else:
+                        detected_mix_language = "urdu"
+                chunk_effective_lang = detected_mix_language
+            else:
+                chunk_effective_lang = speaking_language
 
             whisper_lang, initial_prompt = _whisper_prompt_for_language(chunk_effective_lang)
-            segments_iter, _info = model.transcribe(
-                chunk_arr,
-                language=whisper_lang,
-                task="transcribe",
-                initial_prompt=initial_prompt,
-                beam_size=1,
-                best_of=1,
-                temperature=0.0,
-                vad_filter=False,
-                word_timestamps=True,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.85,
-                log_prob_threshold=-1.5,
-                compression_ratio_threshold=2.2,
-                repetition_penalty=1.15,
-                no_repeat_ngram_size=3,
-            )
+            whisper_task = "translate" if (caption_language == "english" and whisper_lang != "en") else "transcribe"
+            if whisper_task == "translate":
+                initial_prompt = "Clear natural English translation."
+
+            transcribe_kwargs: dict[str, Any] = {
+                "language": whisper_lang,
+                "task": whisper_task,
+                "initial_prompt": initial_prompt,
+                "beam_size": 1,
+                "best_of": 1,
+                "temperature": 0.0,
+                "vad_filter": False,
+                "word_timestamps": False,
+                "condition_on_previous_text": False,
+                "no_speech_threshold": 0.85,
+                "log_prob_threshold": -1.2,
+                "compression_ratio_threshold": 2.2,
+                "repetition_penalty": 1.15,
+                "no_repeat_ngram_size": 3,
+            }
+            segments_iter, _info = model.transcribe(active_arr, **transcribe_kwargs)
 
             for seg in segments_iter:
+                no_speech_prob = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+                avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+                if no_speech_prob > 0.88 and avg_logprob < -1.15:
+                    continue
                 txt = " ".join(str(getattr(seg, "text", "")).split())
                 if not txt:
                     continue
-                words: list[CaptionWord] = []
-                for w in getattr(seg, "words", None) or ():
-                    w_txt = " ".join(str(getattr(w, "word", "")).split())
-                    if not w_txt:
-                        continue
-                    w_start = max(0.0, offset_sec + float(getattr(w, "start", seg.start)))
-                    w_end = max(w_start + 0.02, offset_sec + float(getattr(w, "end", seg.end)))
-                    words.append(CaptionWord(word=w_txt, start=w_start, end=w_end))
-                s_start = max(0.0, offset_sec + float(seg.start))
-                s_end = min(duration, max(s_start + 0.04, offset_sec + float(seg.end)))
+                if txt.startswith(("[", "(")) and txt.endswith(("]", ")")):
+                    continue
+                if any("\u0900" <= ch <= "\u097f" for ch in txt):
+                    # Discard stray Devanagari hallucination if Whisper ever slips outside Urdu/English
+                    continue
+                s_start = max(0.0, effective_offset + float(seg.start))
+                s_end = min(duration, max(s_start + 0.04, effective_offset + float(seg.end)))
                 if s_end > s_start:
                     collected.append(
-                        RawSegment(start=round(s_start, 3), end=round(s_end, 3), text=txt, words=tuple(words))
+                        RawSegment(start=round(s_start, 3), end=round(s_end, 3), text=txt, words=())
                     )
-            if on_progress:
-                on_progress(40 + int(((chunk_idx + 1) / total_chunks) * 50))
+                    seg_pct = min(90, 40 + int((s_end / safe_duration) * 50))
+                    if on_progress and seg_pct > last_pct:
+                        last_pct = seg_pct
+                        on_progress(seg_pct)
+
+            chunk_pct = 40 + int(((chunk_idx + 1) / total_chunks) * 50)
+            if on_progress and chunk_pct > last_pct:
+                last_pct = chunk_pct
+                on_progress(chunk_pct)
 
     if not collected:
         if on_progress:
@@ -1227,7 +1379,7 @@ def _resolve_export_font(font_family: str, *, is_rtl: bool) -> str:
     if lowered in {"", "sans-serif", "inter"}:
         return "Inter"
     if lowered == "serif":
-        return "Times New Roman"
+        return "DejaVu Serif"
     if lowered == "noto nastaliq urdu":
         return "Noto Sans Arabic"
     return raw
@@ -1249,7 +1401,7 @@ def probe_video_dimensions(video_path: Path, ffprobe_binary: str = "ffprobe") ->
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height",
+                "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
                 "-of",
                 "json",
                 str(video_path),
@@ -1263,8 +1415,26 @@ def probe_video_dimensions(video_path: Path, ffprobe_binary: str = "ffprobe") ->
         streams = payload.get("streams") if isinstance(payload, dict) else None
         if not streams:
             raise ValueError("No video stream found")
-        width = int(streams[0]["width"])
-        height = int(streams[0]["height"])
+        stream = streams[0]
+        width = int(stream["width"])
+        height = int(stream["height"])
+        rotation = 0
+        tags = stream.get("tags") or {}
+        if "rotate" in tags:
+            try:
+                rotation = abs(int(float(tags["rotate"]))) % 360
+            except (TypeError, ValueError):
+                rotation = 0
+        if not rotation:
+            for sd in stream.get("side_data_list") or []:
+                if isinstance(sd, dict) and "rotation" in sd:
+                    try:
+                        rotation = abs(int(float(sd["rotation"]))) % 360
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        if rotation in (90, 270):
+            width, height = height, width
     except Exception as exc:
         raise CaptionProcessingError("Unable to read video dimensions for export.") from exc
     if width <= 0 or height <= 0:
@@ -1391,9 +1561,11 @@ def render_captioned_video(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "superfast",
         "-crf",
-        "20",
+        "21",
+        "-threads",
+        "0",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -1418,7 +1590,12 @@ def render_captioned_video(
         raise CaptionProcessingError("Video export produced no output file.")
 
 
-def _run_caption_job(video_id: int, video_path_str: str, speaking_language: str = "urdu_english_mix"):
+def _run_caption_job(
+    video_id: int,
+    video_path_str: str,
+    speaking_language: str = "urdu_english_mix",
+    caption_language: str = "roman",
+):
     db = SessionLocal()
     try:
         video = db.query(Video).filter(Video.id == video_id).first()
@@ -1428,11 +1605,13 @@ def _run_caption_job(video_id: int, video_path_str: str, speaking_language: str 
         db.commit()
         _set_job_state(video_id, progress=5, error=None, speaking_language=speaking_language)
 
-        segments = transcribe_video_file(
-            Path(video_path_str),
-            speaking_language=speaking_language,
-            on_progress=lambda pct: _set_job_state(video_id, progress=pct, error=None),
-        )
+        kwargs: dict[str, Any] = {
+            "speaking_language": speaking_language,
+            "on_progress": lambda pct: _set_job_state(video_id, progress=pct, error=None),
+        }
+        if "caption_language" in inspect.signature(transcribe_video_file).parameters:
+            kwargs["caption_language"] = caption_language
+        segments = transcribe_video_file(Path(video_path_str), **kwargs)
         db.query(CaptionSegment).filter(CaptionSegment.video_id == video_id).delete()
         for seg in segments:
             db.add(
@@ -1532,20 +1711,13 @@ def generate_captions(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
 
     opts = payload or CaptionGenerateRequest()
-    if opts.speaking_language == "english":
-        style = db.query(CaptionStyle).filter(CaptionStyle.video_id == video_id).first()
-        if not style:
-            style = CaptionStyle(video_id=video_id, language_mode="english")
-            db.add(style)
-        else:
-            style.language_mode = "english"
-    elif opts.caption_language in ("urdu", "roman"):
-        style = db.query(CaptionStyle).filter(CaptionStyle.video_id == video_id).first()
-        if not style:
-            style = CaptionStyle(video_id=video_id, language_mode=opts.caption_language)
-            db.add(style)
-        else:
-            style.language_mode = opts.caption_language
+    effective_mode = "english" if opts.speaking_language == "english" else opts.caption_language
+    style = db.query(CaptionStyle).filter(CaptionStyle.video_id == video_id).first()
+    if not style:
+        style = CaptionStyle(video_id=video_id, language_mode=effective_mode)
+        db.add(style)
+    else:
+        style.language_mode = effective_mode
 
     video.caption_status = "pending"
     db.commit()
@@ -1559,7 +1731,7 @@ def generate_captions(
         model=canonical_model,
     )
     video_path = str(get_upload_dir() / video.stored_filename)
-    background_tasks.add_task(_run_caption_job, video.id, video_path, opts.speaking_language)
+    background_tasks.add_task(_run_caption_job, video.id, video_path, opts.speaking_language, opts.caption_language)
     return {
         "video_id": video.id,
         "status": "pending",

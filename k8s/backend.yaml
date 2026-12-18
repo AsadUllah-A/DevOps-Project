@@ -31,12 +31,9 @@ metadata:
   name: backend
   namespace: pakcut
 spec:
-  replicas: 2
+  replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels:
       app: backend
@@ -99,11 +96,11 @@ spec:
             periodSeconds: 20
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: 500m
+              cpu: 250m
               memory: 512Mi
+            limits:
+              cpu: 2000m
+              memory: 2Gi
       volumes:
         - name: uploads
           persistentVolumeClaim:

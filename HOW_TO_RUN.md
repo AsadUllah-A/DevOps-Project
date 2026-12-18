@@ -3,7 +3,7 @@
 
 ## 1. Start the Application
 
-docker compose build -d
+docker compose up -d
 
 Open in browser: http://localhost:8081
 

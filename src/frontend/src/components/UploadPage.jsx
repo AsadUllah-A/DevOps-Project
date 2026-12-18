@@ -31,7 +31,7 @@ export default function UploadPage({
         <div className="card-header">
           <div>
             <h2>Upload Video</h2>
-            <p className="muted-text">MP4, MOV, WebM, or MKV up to 50 MB</p>
+            <p className="muted-text">MP4, MOV, WebM, MKV, or M4V up to 150 MB</p>
           </div>
         </div>
 
@@ -71,7 +71,7 @@ export default function UploadPage({
             <input
               ref={fileInputRef}
               type="file"
-              accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mkv,.mp4,.mov,.webm"
+              accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-m4v,.mkv,.mp4,.mov,.webm,.m4v"
               className="sr-file-input"
               aria-label="Upload video file"
               onChange={(e) => setFile(e.target.files?.[0] || null)}

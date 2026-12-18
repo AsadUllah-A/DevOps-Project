@@ -14,13 +14,17 @@ from models import CaptionSegment, CaptionStyle, User, Video
 
 router = APIRouter(prefix="/api/videos", tags=["videos"])
 
-ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv"}
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
 ALLOWED_MIME_TYPES = {
     "video/mp4",
+    "video/x-m4v",
     "video/quicktime",
     "video/webm",
     "video/x-matroska",
     "video/matroska",
+    "application/mp4",
+    "application/octet-stream",
+    "binary/octet-stream",
 }
 
 
@@ -31,8 +35,17 @@ def get_upload_dir() -> Path:
 
 
 def get_max_upload_bytes() -> int:
-    mb = int(os.getenv("MAX_UPLOAD_MB", "50"))
+    try:
+        mb = max(1, int(os.getenv("MAX_UPLOAD_MB", "150")))
+    except ValueError:
+        mb = 150
     return mb * 1024 * 1024
+
+
+def _normalized_mime(content_type: str | None) -> str:
+    if not content_type:
+        return ""
+    return content_type.split(";", 1)[0].strip().lower()
 
 
 class VideoResponse(BaseModel):
@@ -64,13 +77,16 @@ async def upload_video(
 ):
     orig_name = file.filename or "video.mp4"
     ext = Path(orig_name).suffix.lower()
-    if ext not in ALLOWED_EXTENSIONS or (file.content_type and file.content_type not in ALLOWED_MIME_TYPES):
+    mime = _normalized_mime(file.content_type)
+    is_valid_mime = (not mime) or mime.startswith("video/") or mime in ALLOWED_MIME_TYPES
+    if ext not in ALLOWED_EXTENSIONS or not is_valid_mime:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Unsupported file type. Allowed: mp4, mov, webm, mkv",
+            detail="Unsupported file type. Allowed: mp4, mov, webm, mkv, m4v",
         )
 
     max_bytes = get_max_upload_bytes()
+    max_mb = max_bytes // (1024 * 1024)
     upload_dir = get_upload_dir()
     stored_name = f"{uuid.uuid4().hex}{ext}"
     dest_path = upload_dir / stored_name
@@ -85,7 +101,7 @@ async def upload_video(
                     dest_path.unlink(missing_ok=True)
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"File exceeds {os.getenv('MAX_UPLOAD_MB', '50')} MB limit",
+                        detail=f"File exceeds {max_mb} MB limit",
                     )
                 out.write(chunk)
     finally:
@@ -98,12 +114,18 @@ async def upload_video(
             detail="Uploaded video file is empty.",
         )
 
+    stored_mime = mime if mime.startswith("video/") else f"video/{ext.lstrip('.')}"
+    if stored_mime == "video/mov":
+        stored_mime = "video/quicktime"
+    elif stored_mime == "video/mkv":
+        stored_mime = "video/x-matroska"
+
     video = Video(
         owner_id=current_user.id,
         title=(title or Path(orig_name).stem).strip() or "Untitled Video",
         original_filename=orig_name,
         stored_filename=stored_name,
-        content_type=file.content_type or "video/mp4",
+        content_type=stored_mime,
         size_bytes=total_bytes,
     )
     db.add(video)
@@ -149,6 +171,7 @@ def delete_video(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     file_path = get_upload_dir() / video.stored_filename
     file_path.unlink(missing_ok=True)
+    (get_upload_dir() / f".caption_job_{video_id}.json").unlink(missing_ok=True)
     db.query(CaptionSegment).filter(CaptionSegment.video_id == video_id).delete()
     db.query(CaptionStyle).filter(CaptionStyle.video_id == video_id).delete()
     db.delete(video)

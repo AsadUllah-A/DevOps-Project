@@ -221,12 +221,13 @@ def test_captions_generation_editing_export_style_fonts_and_delete(tmp_path, mon
     assert good_font.status_code == 201
     assert good_font.json()["name"] == "JameelNoori"
 
-    # Delete video & verify stored file cleanup
-    stored_files = [p for p in Path(tmp_path).iterdir() if p.is_file()]
+    # Delete video & verify stored video and job state file cleanup
+    stored_files = [p for p in Path(tmp_path).iterdir() if p.is_file() and p.suffix == ".mp4"]
     assert len(stored_files) == 1
     del_vid = client.delete(f"/api/videos/{video_id}", headers=headers)
     assert del_vid.status_code == 200
     assert not stored_files[0].exists()
+    assert not (Path(tmp_path) / f".caption_job_{video_id}.json").exists()
 
 
 def test_corrupt_video_sets_failed_status_without_fake_captions(tmp_path, monkeypatch):
@@ -324,3 +325,80 @@ def test_split_audio_chunks_covers_long_multi_minute_waveforms():
     assert 23.0 <= chunks[1][0] <= 26.0
     assert 48.0 <= chunks[2][0] <= 51.0
     assert sum(len(c[1]) for c in chunks) == len(wave)
+
+
+def test_upload_accepts_octet_stream_mime_for_valid_extensions(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    headers = _auth_headers("uploader@pakcut.pk", "Uploader")
+
+    mkv_up = client.post(
+        "/api/videos",
+        headers=headers,
+        data={"title": "Octet MKV"},
+        files={"file": ("mobile_clip.mkv", b"\x1a\x45\xdf\xa3mkvdata", "application/octet-stream")},
+    )
+    assert mkv_up.status_code == 201
+    assert mkv_up.json()["title"] == "Octet MKV"
+
+    bad_ext = client.post(
+        "/api/videos",
+        headers=headers,
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+    )
+    assert bad_ext.status_code == 415
+
+
+def test_job_state_persists_across_disk_reads(tmp_path, monkeypatch):
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    captions._set_job_state(999, progress=65, error=None, speaking_language="urdu")
+    with captions._job_state_lock:
+        captions._job_state.clear()
+    restored = captions._get_job_state(999)
+    assert restored["progress"] == 65
+    assert restored["speaking_language"] == "urdu"
+
+
+def test_urdu_mix_forces_urdu_over_hindi_and_english_mode_translates(tmp_path, monkeypatch):
+    import types
+
+    import numpy as np
+
+    video_file = tmp_path / "sample.mp4"
+    video_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    monkeypatch.setattr(captions, "probe_duration", lambda p: 4.0)
+    monkeypatch.setattr(captions, "extract_audio", lambda vp, ap: ap.write_bytes(b"wav"))
+    monkeypatch.setattr(captions, "_load_wav_float32", lambda wp: np.full((16000 * 4,), 0.2, dtype=np.float32))
+
+    calls: list[dict[str, object]] = []
+
+    class FakeModel:
+        def detect_language(self, arr):
+            return ("hi", 0.92, [])
+
+        def transcribe(self, arr, **kwargs):
+            calls.append(kwargs)
+            txt = "Hello everyone today" if kwargs.get("task") == "translate" else "السلام علیکم دوستو"
+            seg = types.SimpleNamespace(start=0.2, end=3.2, text=txt, no_speech_prob=0.1, avg_logprob=-0.2)
+            return ([seg], types.SimpleNamespace(language=kwargs.get("language"), language_probability=0.95))
+
+    monkeypatch.setattr(captions, "_get_whisper_small_model", lambda: (FakeModel(), "openai/whisper-small"))
+
+    urdu_segs = captions.transcribe_video_file(
+        video_file,
+        speaking_language="urdu_english_mix",
+        caption_language="roman",
+    )
+    assert calls[0]["language"] == "ur"
+    assert calls[0]["task"] == "transcribe"
+    assert urdu_segs[0]["text_urdu"] == "السلام علیکم دوستو"
+    assert "assalam" in urdu_segs[0]["text_roman"].lower()
+
+    calls.clear()
+    en_segs = captions.transcribe_video_file(
+        video_file,
+        speaking_language="urdu",
+        caption_language="english",
+    )
+    assert calls[0]["language"] == "ur"
+    assert calls[0]["task"] == "translate"
+    assert en_segs[0]["text_roman"] == "Hello everyone today"

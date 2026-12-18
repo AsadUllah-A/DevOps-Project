@@ -106,6 +106,7 @@ jobs:
         with:
           context: .
           file: docker/backend.Dockerfile
+          build-args: PREBAKE_WHISPER=true
           push: false
           load: true
           tags: ghcr.io/${{ steps.vars.outputs.owner_lc }}/pakcut-backend:${{ steps.vars.outputs.short_sha }}

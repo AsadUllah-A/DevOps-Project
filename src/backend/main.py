@@ -1,9 +1,13 @@
+import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger("pakcut.api")
 
 from fastapi import Depends, FastAPI, HTTPException, status  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
@@ -32,7 +36,18 @@ from videos import router as videos_router  # noqa: E402
 async def lifespan(app: FastAPI):
     get_jwt_secret()
     if os.getenv("SKIP_DB_INIT") != "true":
-        Base.metadata.create_all(bind=engine)
+        last_exc: Exception | None = None
+        for attempt in range(1, 6):
+            try:
+                Base.metadata.create_all(bind=engine)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Database init attempt %d/5 failed (%s); retrying...", attempt, exc)
+                time.sleep(2.0)
+        if last_exc is not None:
+            raise last_exc
         warmup_whisper_small_async()
     yield
 
